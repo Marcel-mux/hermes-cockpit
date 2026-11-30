@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, AppState, Easing, Image, Keyboard, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, AppState, Easing, Image, Keyboard, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -417,6 +417,8 @@ function isUserFacingBriefMessage(message: Message): boolean {
 
 export default function App() {
   const [isDark, setIsDark] = useState(true);
+  const { width: windowWidth } = useWindowDimensions();
+  const isDesktop = windowWidth >= 960;
 
   useEffect(() => {
     loadThemeMode().then(saved => {
@@ -454,9 +456,138 @@ export default function App() {
   const [profile, setProfile] = useState<ConnectionProfile | null>(null);
   const [tab, setTab] = useState<Tab>('chat');
   const [settingsSubScreen, setSettingsSubScreen] = useState<SettingsSubScreen>('main');
+  const prevTabRef = useRef<{ tab: Tab; sub: SettingsSubScreen }>({ tab: 'chat', sub: 'main' });
+  const [tabAnimState, setTabAnimState] = useState<{ tick: number; dir: 'left' | 'right' }>({ tick: 0, dir: 'right' });
+  const tabOpacity = useRef(new Animated.Value(1)).current;
+  const tabSlideX = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    if (prev.tab === tab && prev.sub === settingsSubScreen) return;
+    const order: Record<string, number> = { home: -1, chat: 0, logs: 1, pulse: 2, settings: 3, approvals: 3, artifacts: 3 };
+    const dirNum = prev.tab !== tab
+      ? ((order[tab] ?? 0) >= (order[prev.tab] ?? 0) ? 1 : -1)
+      : (settingsSubScreen === 'main' ? -1 : 1);
+    prevTabRef.current = { tab, sub: settingsSubScreen };
+    if (Platform.OS === 'web') {
+      setTabAnimState(s => ({ tick: s.tick + 1, dir: dirNum >= 0 ? 'right' : 'left' }));
+      return;
+    }
+    tabOpacity.setValue(0);
+    tabSlideX.setValue(dirNum * 20);
+    Animated.parallel([
+      Animated.timing(tabOpacity, {
+        toValue: 1,
+        duration: 240,
+        easing: Easing.out(Easing.poly(4)),
+        useNativeDriver: true,
+      }),
+      Animated.timing(tabSlideX, {
+        toValue: 0,
+        duration: 260,
+        easing: Easing.out(Easing.poly(4)),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [tab, settingsSubScreen, tabOpacity, tabSlideX]);
+
+  const tabAnimStyle = useMemo(() => {
+    if (Platform.OS === 'web') {
+      if (tabAnimState.tick === 0) return undefined;
+      const suffix = tabAnimState.tick % 2 === 0 ? 'A' : 'B';
+      const animName = tabAnimState.dir === 'right' ? `tabEnterRight${suffix}` : `tabEnterLeft${suffix}`;
+      return {
+        animationName: animName,
+        animationDuration: '260ms',
+        animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        animationFillMode: 'both',
+        willChange: 'transform, opacity',
+      } as any;
+    }
+    return { opacity: tabOpacity, transform: [{ translateX: tabSlideX }] };
+  }, [tabAnimState, tabOpacity, tabSlideX]);
   const [opsScreen, setOpsScreen] = useState<OpsScreen>('hub');
   const [status, setStatus] = useState<Status>('idle');
   const [statusPayload, setStatusPayload] = useState<any>(null);
+
+  const swipeStateRef = useRef<{ tab: Tab; sub: SettingsSubScreen; status: Status; modalOpen: boolean }>({
+    tab: 'chat',
+    sub: 'main',
+    status: 'idle',
+    modalOpen: false,
+  });
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    let startX = 0;
+    let startY = 0;
+    let startAt = 0;
+    let tracking = false;
+
+    const isHorizScrollable = (target: EventTarget | null, boundary: HTMLElement | null): boolean => {
+      let el = target as HTMLElement | null;
+      while (el && el !== boundary) {
+        const tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (el.scrollWidth > el.clientWidth + 4) {
+          const ox = window.getComputedStyle(el).overflowX;
+          if (ox === 'auto' || ox === 'scroll') return true;
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      const st = swipeStateRef.current;
+      if (st.status !== 'connected' || st.tab === 'home' || st.modalOpen) return;
+      if (e.touches.length !== 1) { tracking = false; return; }
+      const bodyEl = document.getElementById('cockpit-main-body');
+      if (!bodyEl || !bodyEl.contains(e.target as Node)) { tracking = false; return; }
+      const t = e.touches[0];
+      if (t.clientX < 24) { tracking = false; return; }
+      if (isHorizScrollable(e.target, bodyEl)) { tracking = false; return; }
+      startX = t.clientX;
+      startY = t.clientY;
+      startAt = Date.now();
+      tracking = true;
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (!tracking) return;
+      tracking = false;
+      if (e.changedTouches.length !== 1) return;
+      const t = e.changedTouches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      const dt = Date.now() - startAt;
+      if (dt > 450 || Math.abs(dx) < 65 || Math.abs(dy) > 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+
+      const st = swipeStateRef.current;
+      if (st.tab === 'settings' && st.sub !== 'main') {
+        if (dx > 0) setSettingsSubScreen('main');
+        return;
+      }
+      const order: Tab[] = ['chat', 'logs', 'pulse', 'settings'];
+      const currentKey: Tab = (st.tab === 'logs' || st.tab === 'pulse' || st.tab === 'settings') ? st.tab : 'chat';
+      const idx = order.indexOf(currentKey);
+      const nextIdx = dx < 0 ? idx + 1 : idx - 1;
+      if (nextIdx >= 0 && nextIdx < order.length) {
+        setTab(order[nextIdx]);
+        setSettingsSubScreen('main');
+      }
+    };
+
+    const onTouchCancel = () => { tracking = false; };
+    document.addEventListener('touchstart', onTouchStart, { passive: true });
+    document.addEventListener('touchend', onTouchEnd, { passive: true });
+    document.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    return () => {
+      document.removeEventListener('touchstart', onTouchStart);
+      document.removeEventListener('touchend', onTouchEnd);
+      document.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, []);
   const [error, setError] = useState('');
   const [events, setEvents] = useState<HermesEvent[]>([]);
   // `session.resume` mengembalikan `prompts` = approval/clarify yang MASIH ditahan
@@ -512,6 +643,15 @@ export default function App() {
   const [sessionModelInfo, setSessionModelInfo] = useState<any>(null);
   const [modelOptions, setModelOptions] = useState<any>(null);
   const [modelModalOpen, setModelModalOpen] = useState(false);
+
+  useEffect(() => {
+    swipeStateRef.current = {
+      tab,
+      sub: settingsSubScreen,
+      status,
+      modalOpen: Boolean(modelModalOpen || profileModalOpen || newProfileModalOpen),
+    };
+  }, [tab, settingsSubScreen, status, modelModalOpen, profileModalOpen, newProfileModalOpen]);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<string>(REASONING_AUTO);
   const [streamingReasoning, setStreamingReasoning] = useState('');
@@ -980,11 +1120,23 @@ export default function App() {
               }
             />
           ) : null}
-          <View style={styles.body}>
-            {tab === 'home' && <ConnectScreen profiles={profiles} active={profile} status={status} error={error} statusPayload={statusPayload} onSelect={setProfile} onSave={async (p: ConnectionProfile) => { setProfile(p); setProfiles(await upsertProfile(p)); await connect(p); }} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />}
+          <View nativeID="cockpit-main-body" style={[styles.body, { overflow: 'hidden' }, isDesktop && tab !== 'home' && { flexDirection: 'row' }]}>
+            {tab === 'home' && (
+              <View style={[{ flex: 1 }, isDesktop && { width: '100%', maxWidth: 520, alignSelf: 'center' }]}>
+                <ConnectScreen profiles={profiles} active={profile} status={status} error={error} statusPayload={statusPayload} onSelect={setProfile} onSave={async (p: ConnectionProfile) => { setProfile(p); setProfiles(await upsertProfile(p)); await connect(p); }} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />
+              </View>
+            )}
 
             {/* Chat stays mounted so typed prompt text, attachments, and scroll position are fully preserved across tab switches */}
-            <View style={[{ flex: 1 }, tab !== 'chat' && { display: 'none' }]}>
+            <View
+              style={[
+                tab === 'chat'
+                  ? { flex: 1, minWidth: 0 }
+                  : (isDesktop && tab !== 'home')
+                    ? { flexGrow: 0, flexShrink: 0 }
+                    : { display: 'none' },
+              ]}
+            >
               <ChatScreen
                 rest={rest}
                 rpc={rpcRef.current}
@@ -994,6 +1146,11 @@ export default function App() {
                 onProfilePress={() => setProfileModalOpen(true)}
                 onNewProfilePress={() => setNewProfileModalOpen(true)}
                 onNavigate={(nextTab: Tab, nextOps?: OpsScreen) => { setTab(nextTab); if (nextOps) setOpsScreen(nextOps); }}
+                isDesktop={isDesktop}
+                showDesktopSidebar={isDesktop && tab !== 'home'}
+                activeTab={tab}
+                onSelectTab={(next: Tab) => { setTab(next); setSettingsSubScreen('main'); }}
+                chatTabAnimStyle={tabAnimStyle}
                 connected={status === 'connected' && wsOpen}
                 status={status}
                 activeSession={activeSession}
@@ -1018,39 +1175,45 @@ export default function App() {
               />
             </View>
 
-            {tab === 'logs' && <LogsScreen rest={rest} />}
-            {tab === 'pulse' && (
-              <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} />
-            )}
-            {tab === 'settings' && settingsSubScreen === 'main' && (
-              <SettingsScreen
-                rest={rest}
-                profile={profile}
-                statusPayload={statusPayload}
-                onOpenSubScreen={setSettingsSubScreen}
-                onDisconnect={async () => {
-                  if (profile?.id) await deleteProfile(profile.id);
-                  setProfile(null);
-                  setTab('home');
-                }}
-              />
-            )}
-            {tab === 'settings' && settingsSubScreen === 'skills' && (
-              <SkillsScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
-            )}
-            {tab === 'settings' && settingsSubScreen === 'artifacts' && (
-              <ArtifactsScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
-            )}
-            {tab === 'settings' && settingsSubScreen === 'mcp' && (
-              <McpScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
-            )}
-            {tab === 'settings' && settingsSubScreen === 'cron' && (
-              <CronScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
-            )}
-            {tab === 'approvals' && <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} onBack={() => setTab('settings')} />}
-            {tab === 'artifacts' && <ArtifactsScreen rest={rest} onBack={() => setTab('settings')} />}
+            {tab !== 'chat' && tab !== 'home' ? (
+              <Animated.View style={[{ flex: 1, minWidth: 0 }, isDesktop && { alignItems: 'center' }, tabAnimStyle]}>
+                <View style={[{ flex: 1, width: '100%' }, isDesktop && { maxWidth: 960 }]}>
+                  {tab === 'logs' && <LogsScreen rest={rest} />}
+                  {tab === 'pulse' && (
+                    <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} />
+                  )}
+                  {tab === 'settings' && settingsSubScreen === 'main' && (
+                    <SettingsScreen
+                      rest={rest}
+                      profile={profile}
+                      statusPayload={statusPayload}
+                      onOpenSubScreen={setSettingsSubScreen}
+                      onDisconnect={async () => {
+                        if (profile?.id) await deleteProfile(profile.id);
+                        setProfile(null);
+                        setTab('home');
+                      }}
+                    />
+                  )}
+                  {tab === 'settings' && settingsSubScreen === 'skills' && (
+                    <SkillsScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
+                  )}
+                  {tab === 'settings' && settingsSubScreen === 'artifacts' && (
+                    <ArtifactsScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
+                  )}
+                  {tab === 'settings' && settingsSubScreen === 'mcp' && (
+                    <McpScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
+                  )}
+                  {tab === 'settings' && settingsSubScreen === 'cron' && (
+                    <CronScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
+                  )}
+                  {tab === 'approvals' && <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} onBack={() => setTab('settings')} />}
+                  {tab === 'artifacts' && <ArtifactsScreen rest={rest} onBack={() => setTab('settings')} />}
+                </View>
+              </Animated.View>
+            ) : null}
           </View>
-          {status === 'connected' ? (
+          {status === 'connected' && !isDesktop ? (
             <TabBar
               active={tab === 'logs' || tab === 'pulse' || tab === 'settings' ? tab : 'chat'}
               setActive={(next) => { setTab(next); setSettingsSubScreen('main'); }}
@@ -1425,8 +1588,21 @@ function smartMergeTranscript(committed: string, incoming: string): string {
   return `${c} ${inc}`;
 }
 
-function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
-  const { colors, styles, isDark, toggleTheme } = useTheme();
+function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
+  const { colors, styles, isDark } = useTheme();
+  const sidebarSearchRef = useRef<any>(null);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !showDesktopSidebar || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        sidebarSearchRef.current?.focus?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showDesktopSidebar]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const activeSessionObj = useMemo(() => sessions.find((s: SessionSummary) => sessionId(s) === activeSession), [sessions, activeSession]);
   // Model sesi menang atas model default profil — biar pill ikut sesi yang dibuka.
@@ -1497,6 +1673,11 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
   // Active Pending Controls in Chat (Approvals & Clarify)
   const [respondingControl, setRespondingControl] = useState(false);
+  const [approvalChoicePending, setApprovalChoicePending] = useState<null | 'once' | 'session' | 'deny' | 'always'>(null);
+  const [dismissedApprovalIds, setDismissedApprovalIds] = useState<Set<string>>(new Set());
+  const [approvalFlash, setApprovalFlash] = useState<null | { choice: string; at: number }>(null);
+  const approvalFlashTimer = useRef<any>(null);
+  useEffect(() => () => { if (approvalFlashTimer.current) clearTimeout(approvalFlashTimer.current); }, []);
   const [clarifyAnswerText, setClarifyAnswerText] = useState('');
   const [clarifySelectedChoices, setClarifySelectedChoices] = useState<string[]>([]);
   const [dismissedClarifyIds, setDismissedClarifyIds] = useState<Set<string>>(new Set());
@@ -1513,9 +1694,9 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     return (events || []).find((e: HermesEvent) => {
       const matchSid = !e.session_id || e.session_id === activeSession || e.session_id === activeRuntimeSession;
       const pid = e.payload?.prompt_id || e.payload?.request_id;
-      return matchSid && e.type === 'approval.request' && (!pid || !settledIds.has(pid));
+      return matchSid && e.type === 'approval.request' && (!pid || (!settledIds.has(pid) && !dismissedApprovalIds.has(pid)));
     });
-  }, [events, activeSession, activeRuntimeSession]);
+  }, [events, activeSession, activeRuntimeSession, dismissedApprovalIds]);
 
   const activeClarify = useMemo(() => {
     // Check if there is a settled event for this clarify prompt
@@ -1533,18 +1714,34 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
   }, [events, activeSession, activeRuntimeSession, dismissedClarifyIds]);
 
   const handleApprovalRespond = async (choice: 'once' | 'deny' | 'session' | 'always') => {
-    if (!activeApproval || !rpc) return;
+    if (!activeApproval || !rpc || respondingControl) return;
+    const p = activeApproval.payload || {};
+    const promptId = p.prompt_id || p.request_id || activeApproval.session_id || '';
+    const gen = p.execution_generation;
+    const targetSid = activeApproval.session_id || activeRuntimeSession || activeSession;
     setRespondingControl(true);
+    setApprovalChoicePending(choice);
     try {
-      const p = activeApproval.payload || {};
-      const promptId = p.prompt_id || p.request_id || activeApproval.session_id || '';
-      const gen = p.execution_generation;
-      const targetSid = activeApproval.session_id || activeRuntimeSession || activeSession;
       await rpc.approval(targetSid, choice, promptId, gen);
+      // Optimistic dismissal: hide the card immediately instead of waiting for the
+      // approval.settled WS event (which can lag or carry a mismatched prompt_id).
+      if (promptId) setDismissedApprovalIds(prev => new Set(prev).add(promptId));
+      if (typeof setEvents === 'function') {
+        setEvents((prev: any) => [...prev, {
+          type: 'approval.settled',
+          session_id: targetSid,
+          receivedAt: Date.now(),
+          payload: { prompt_id: promptId, request_id: promptId }
+        }]);
+      }
+      setApprovalFlash({ choice, at: Date.now() });
+      if (approvalFlashTimer.current) clearTimeout(approvalFlashTimer.current);
+      approvalFlashTimer.current = setTimeout(() => { setApprovalFlash(null); approvalFlashTimer.current = null; }, 3200);
     } catch (e: any) {
-      Alert.alert('Approval Error', e?.message || 'Gagal merespon approval');
+      Alert.alert('Approval Error', e?.message || 'Failed to send approval response');
     } finally {
       setRespondingControl(false);
+      setApprovalChoicePending(null);
     }
   };
 
@@ -2926,7 +3123,8 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
   const openSession = async (sid: string) => {
     if (!sid) return;
-    closeDrawer();
+    if (drawerVisible) closeDrawer();
+    if (activeTab !== 'chat') onSelectTab?.('chat');
     if (activeSession === sid && messages.length > 0) {
       void syncMessages();
       return;
@@ -3030,7 +3228,8 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
       setActiveSession(sid);
       setActiveRuntimeSession(runtime);
       setMessages([]);
-      closeDrawer();
+      if (drawerVisible) closeDrawer();
+      if (activeTab !== 'chat') onSelectTab?.('chat');
       if (sid) saveLastSessionId(sid).catch(() => undefined);
       await refresh();
     } catch (e: any) {
@@ -3449,9 +3648,94 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     return () => show.remove();
   }, [scrollToBottom]);
 
-  return <View style={styles.chatRoot}>
+  // Re-pin to bottom when the chat tab becomes visible again (e.g. after viewing
+  // Logs/Pulse/Settings on desktop). Hidden via display:none, onLayout won't fire.
+  useEffect(() => {
+    if (showDesktopSidebar && activeTab === 'chat' && stickToBottomRef.current) {
+      const timer = setTimeout(() => scrollToBottom(false), 60);
+      return () => clearTimeout(timer);
+    }
+  }, [activeTab, showDesktopSidebar, scrollToBottom]);
+
+  return <View style={[styles.chatRoot, showDesktopSidebar && { flexDirection: 'row' }]}>
+    {showDesktopSidebar ? (
+      <View style={styles.desktopSidebar} nativeID="cockpit-desktop-sidebar">
+        <View style={styles.desktopNavRow}>
+          {tabs.map(t => {
+            const isActive = (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat') === t.id;
+            return (
+              <Pressable
+                key={t.id}
+                onPress={() => onSelectTab?.(t.id)}
+                style={[styles.desktopNavBtn, isActive && styles.desktopNavBtnActive]}
+              >
+                <Ionicons name={t.icon} size={15} color={isActive ? colors.primary : colors.muted} />
+                <Text style={[styles.desktopNavText, isActive && styles.desktopNavTextActive]} numberOfLines={1}>{t.label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <Button text="New chat" icon="add-outline" onPress={() => { void newSession(); }} />
+        <View style={styles.drawerFilterRow}>
+          <Pressable onPress={() => { setDrawerMode('chats'); void syncRunningSessions(); loadSessions(true, 0, 'chats').catch(e => setErr(e.message)); }} style={[styles.drawerFilterPill, drawerMode === 'chats' && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>Chat</Text></Pressable>
+          <Pressable onPress={() => { setDrawerMode('cron'); void syncRunningSessions(); loadSessions(true, 0, 'cron').catch(e => setErr(e.message)); }} style={[styles.drawerFilterPill, drawerMode === 'cron' && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>Cron</Text></Pressable>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: colors.stroke, backgroundColor: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)' }}>
+          <Ionicons name="search-outline" size={14} color={colors.muted} />
+          <TextInput
+            ref={sidebarSearchRef}
+            value={drawerQuery}
+            onChangeText={setDrawerQuery}
+            placeholder={drawerMode === 'cron' ? 'Search cron…' : 'Search sessions… (Ctrl+K)'}
+            placeholderTextColor={colors.faint}
+            style={{ flex: 1, paddingVertical: 7, fontSize: 12, color: colors.text }}
+          />
+          {drawerQuery ? (
+            <Pressable onPress={() => setDrawerQuery('')} hitSlop={8}>
+              <Ionicons name="close-circle" size={14} color={colors.muted} />
+            </Pressable>
+          ) : null}
+        </View>
+        {loadingSessions && drawerSessions.length === 0 ? <LoadingBlock label="Loading sessions…" compact /> : (
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{ gap: 6, paddingBottom: 16 }}
+            onScroll={(event) => { if (isNearScrollEnd(event)) loadSessions(false).catch(e => setErr(e.message)); }}
+            scrollEventThrottle={240}
+          >
+            {drawerSessions.map(s => {
+              const sid = sessionId(s);
+              const isRunning = isSessionRunning(sid);
+              return (
+                <View key={sid} style={[styles.desktopSidebarItem, activeSession === sid && styles.selected]}>
+                  <Pressable style={{ flex: 1, minWidth: 0 }} onPress={() => { void openSession(sid); }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      {isRunning ? (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3.5, backgroundColor: isDark ? 'rgba(34,197,94,0.18)' : 'rgba(22,163,74,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 99 }}>
+                          <View style={{ width: 5, height: 5, borderRadius: 99, backgroundColor: '#22c55e' }} />
+                          <Text style={{ fontSize: 8.5, fontWeight: '800', color: isDark ? '#4ade80' : '#16a34a', letterSpacing: 0.3 }}>RUN</Text>
+                        </View>
+                      ) : null}
+                      <Text style={[styles.listTitle, { flexShrink: 1 }]} numberOfLines={1}>{titleOf(s)}</Text>
+                    </View>
+                    <Text style={styles.listSub} numberOfLines={1}>{shortId(sid)} · {safeText(s.message_count ?? 0)} msgs</Text>
+                  </Pressable>
+                  <Pressable onPress={() => openRename(sid, titleOf(s))} style={styles.drawerRenameBtn}>
+                    <Ionicons name="create-outline" size={15} color={colors.muted} />
+                  </Pressable>
+                </View>
+              );
+            })}
+            {loadingMoreSessions ? <LoadingBlock label="Loading more…" compact /> : sessionsHasMore ? <Text style={styles.mutedCenter}>Scroll for more</Text> : null}
+          </ScrollView>
+        )}
+      </View>
+    ) : null}
+    <Animated.View style={[{ flex: 1, minWidth: 0 }, showDesktopSidebar && activeTab !== 'chat' && { display: 'none' }, chatTabAnimStyle]}>
     <View style={styles.chatTopBar}>
-      <Pressable onPress={openDrawer} style={styles.iconButton} accessibilityLabel="Open chats"><Ionicons name="menu-outline" size={24} color={colors.text} /></Pressable>
+      {!showDesktopSidebar ? (
+        <Pressable onPress={openDrawer} style={styles.iconButton} accessibilityLabel="Open chats"><Ionicons name="menu-outline" size={24} color={colors.text} /></Pressable>
+      ) : null}
       <View style={{ flex: 1 }}>
         <Pressable disabled={!activeSession} onPress={() => activeSession && openRename(activeSession, activeSessionTitle)} style={styles.chatTitleRow}>
           <Text style={styles.chatTitle} numberOfLines={1}>{activeSessionTitle}</Text>
@@ -3630,7 +3914,12 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     ) : null}
     <ScrollView
       ref={scrollRef}
-      contentContainerStyle={[styles.chatMessages, searchOpen && { paddingTop: 22 }, Platform.OS === 'web' && textScale !== 1 ? ({ zoom: textScale } as any) : null]}
+      contentContainerStyle={[
+        styles.chatMessages,
+        searchOpen && { paddingTop: 22 },
+        isDesktop && { maxWidth: 900, width: '100%', alignSelf: 'center', paddingHorizontal: 20 },
+        Platform.OS === 'web' && textScale !== 1 ? ({ zoom: textScale } as any) : null,
+      ]}
       onScroll={onChatScroll}
       scrollEventThrottle={60}
       onTouchStart={() => { isUserTouchingRef.current = true; }}
@@ -3676,6 +3965,7 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
         </View>
       ) : null}
     </ScrollView>
+    <View style={isDesktop ? { width: '100%', maxWidth: 900, alignSelf: 'center' } : undefined}>
     {queuedAdmission ? (
       <View style={{
         flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 12, marginBottom: 6,
@@ -3736,6 +4026,7 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
         backgroundColor: colors.card,
         borderWidth: 1.5,
         borderColor: colors.warn,
+        opacity: respondingControl ? 0.6 : 1,
         shadowColor: '#000',
         shadowOpacity: 0.15,
         shadowRadius: 6,
@@ -3768,7 +4059,7 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
           <Pressable
             disabled={respondingControl}
             onPress={() => void handleApprovalRespond('once')}
-            style={{
+            style={({ pressed }) => [{
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
@@ -3776,15 +4067,19 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
               paddingHorizontal: 12,
               paddingVertical: 7,
               borderRadius: 8
-            }}
+            }, (pressed || respondingControl) && { opacity: 0.65 }]}
           >
-            <Ionicons name="checkmark" size={15} color="#fff" />
-            <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Approve Once</Text>
+            {approvalChoicePending === 'once'
+              ? <ActivityIndicator size="small" color="#fff" />
+              : <Ionicons name="checkmark" size={15} color="#fff" />}
+            <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>
+              {approvalChoicePending === 'once' ? 'Approving…' : 'Approve Once'}
+            </Text>
           </Pressable>
           <Pressable
             disabled={respondingControl}
             onPress={() => void handleApprovalRespond('session')}
-            style={{
+            style={({ pressed }) => [{
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
@@ -3794,15 +4089,19 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
               borderRadius: 8,
               borderWidth: 1,
               borderColor: colors.stroke
-            }}
+            }, (pressed || respondingControl) && { opacity: 0.65 }]}
           >
-            <Ionicons name="infinite-outline" size={15} color={colors.text} />
-            <Text style={{ color: colors.text, fontSize: 12, fontWeight: '600' }}>For Session</Text>
+            {approvalChoicePending === 'session'
+              ? <ActivityIndicator size="small" color={colors.text} />
+              : <Ionicons name="infinite-outline" size={15} color={colors.text} />}
+            <Text style={{ color: colors.text, fontSize: 12, fontWeight: '600' }}>
+              {approvalChoicePending === 'session' ? 'Allowing…' : 'For Session'}
+            </Text>
           </Pressable>
           <Pressable
             disabled={respondingControl}
             onPress={() => void handleApprovalRespond('deny')}
-            style={{
+            style={({ pressed }) => [{
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
@@ -3812,12 +4111,42 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
               borderRadius: 8,
               borderWidth: 1,
               borderColor: colors.bad
-            }}
+            }, (pressed || respondingControl) && { opacity: 0.65 }]}
           >
-            <Ionicons name="close" size={15} color={colors.bad} />
-            <Text style={{ color: colors.bad, fontSize: 12, fontWeight: '700' }}>Deny</Text>
+            {approvalChoicePending === 'deny'
+              ? <ActivityIndicator size="small" color={colors.bad} />
+              : <Ionicons name="close" size={15} color={colors.bad} />}
+            <Text style={{ color: colors.bad, fontSize: 12, fontWeight: '700' }}>
+              {approvalChoicePending === 'deny' ? 'Denying…' : 'Deny'}
+            </Text>
           </Pressable>
         </View>
+      </View>
+    ) : null}
+
+    {/* Approval confirmation flash (optimistic, auto-hides ~3.2s) */}
+    {approvalFlash && !activeApproval ? (
+      <View style={{
+        marginHorizontal: 12,
+        marginBottom: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 10,
+        backgroundColor: colors.card,
+        borderWidth: 1,
+        borderColor: approvalFlash.choice === 'deny' ? colors.bad : colors.good,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+      }}>
+        <Ionicons
+          name={approvalFlash.choice === 'deny' ? 'close-circle' : 'checkmark-circle'}
+          size={16}
+          color={approvalFlash.choice === 'deny' ? colors.bad : colors.good}
+        />
+        <Text style={{ fontSize: 12, fontWeight: '700', color: approvalFlash.choice === 'deny' ? colors.bad : colors.good }}>
+          {approvalFlash.choice === 'deny' ? 'Denied — command blocked' : 'Approved — executing'}
+        </Text>
       </View>
     ) : null}
 
@@ -4002,11 +4331,20 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
       <TextInput
         value={prompt}
         onChangeText={setPrompt}
-        placeholder={attachments.length ? "Add a message..." : "Message Hermes…"}
+        placeholder={attachments.length ? "Add a message..." : (isDesktop ? "Message Hermes… (Enter to send, Shift+Enter for newline)" : "Message Hermes…")}
         placeholderTextColor={colors.faint}
         style={styles.composerInput}
         multiline
         numberOfLines={1}
+        onKeyPress={Platform.OS === 'web' && isDesktop ? ((e: any) => {
+          const ne = e?.nativeEvent || e;
+          if (ne?.key === 'Enter' && !ne?.shiftKey && !e?.shiftKey && !ne?.isComposing) {
+            e.preventDefault?.();
+            if (connected && (prompt.trim() || attachments.length)) {
+              void submit();
+            }
+          }
+        }) : undefined}
       />
       <Pressable
         onPressIn={handleMicDown}
@@ -4038,6 +4376,8 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
         <Ionicons name="send" color={colors.text} size={16}/>
       </Pressable>
     </View>
+    </View>
+    </Animated.View>
     <Modal visible={drawerVisible} transparent animationType="none" onRequestClose={() => closeDrawer()}>
       <Animated.View style={[styles.drawerScrim, { opacity: scrimOpacity }]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={() => closeDrawer()} />
@@ -5169,6 +5509,8 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [busyJob, setBusyJob] = useState<{ id: string; action: 'pause' | 'run' | 'delete' } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const load = async () => {
     if (!rest) return;
     if (!cachedCronJobs.length) setLoading(true);
@@ -5203,14 +5545,15 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     // Optimistic UI update: langsung ubah tombol seketika tanpa nunggu network roundtrip
     setJobs(prev => {
       const updated = prev.map(item => {
-        if ((item.id || item.job_id) === jid) {
-          return { ...item, enabled: !targetPaused, state: targetPaused ? 'paused' : 'scheduled' };
+        if (safeText(item.job_id || item.id) === jid) {
+          return { ...item, enabled: !targetPaused, state: targetPaused ? 'paused' : 'scheduled', paused: targetPaused };
         }
         return item;
       });
       cachedCronJobs = updated;
       return updated;
     });
+    setBusyJob({ id: jid, action: 'pause' });
     setNotice(targetPaused ? `"${jName}" dijeda (paused).` : `"${jName}" diaktifkan (active).`);
     setErr('');
 
@@ -5228,11 +5571,14 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     } catch (e: any) {
       setErr(`Gagal mengubah status cron: ${e.message}`);
       void load();
+    } finally {
+      setBusyJob(prev => (prev?.id === jid ? null : prev));
     }
   };
   const runJob = async (job: CronJob) => {
     const jid = safeText(job.job_id || job.id);
     const jName = safeText(job.name || jid);
+    setBusyJob({ id: jid, action: 'run' });
     setNotice(`Menjalankan cron "${jName}"…`);
     setErr('');
     try {
@@ -5245,34 +5591,31 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
         setErr(`Gagal menjalankan cron: ${e.message}`);
       }
     } finally {
+      setBusyJob(prev => (prev?.id === jid ? null : prev));
       void load();
     }
   };
-  const removeJob = (job: CronJob) => {
+  const confirmAndRemoveJob = async (job: CronJob) => {
     const jid = safeText(job.job_id || job.id);
     const jName = safeText(job.name || jid);
-    Alert.alert(
-      'Hapus Cron Job?',
-      `Yakin ingin menghapus cron "${jName}"?`,
-      [
-        { text: 'Batal', style: 'cancel' },
-        {
-          text: 'Hapus',
-          style: 'destructive',
-          onPress: () => void (async () => {
-            try {
-              setNotice(`Menghapus "${jName}"…`);
-              setErr('');
-              await rest?.deleteCronJob(jid);
-              setNotice(`Cron "${jName}" berhasil dihapus.`);
-              await load();
-            } catch (e: any) {
-              setErr(`Gagal menghapus cron: ${e.message}`);
-            }
-          })()
-        }
-      ]
-    );
+    setConfirmDeleteId(null);
+    setBusyJob({ id: jid, action: 'delete' });
+    try {
+      setNotice(`Menghapus "${jName}"…`);
+      setErr('');
+      await rest?.deleteCronJob(jid);
+      setJobs(prev => {
+        const updated = prev.filter(item => safeText(item.job_id || item.id) !== jid);
+        cachedCronJobs = updated;
+        return updated;
+      });
+      setNotice(`Cron "${jName}" berhasil dihapus.`);
+      await load();
+    } catch (e: any) {
+      setErr(`Gagal menghapus cron: ${e.message}`);
+    } finally {
+      setBusyJob(prev => (prev?.id === jid ? null : prev));
+    }
   };
   return <ScrollView contentContainerStyle={styles.screen}>
     {onBack ? (
@@ -5302,15 +5645,42 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
         const id = safeText(j.job_id || j.id);
         const scheduleText = safeText((j as any).schedule_display || (typeof j.schedule === 'object' ? (j.schedule as any).display : j.schedule));
         const isPaused = j.enabled === false || (j as any).state === 'paused' || (j as any).paused;
+        const jobBusy = busyJob?.id === id ? busyJob.action : null;
+        const isConfirmingDelete = confirmDeleteId === id;
         return <Card key={id || makeId()}>
           <Text style={styles.listTitle}>{safeText(j.name || id)}</Text>
           <Text style={styles.listSub}>{scheduleText || 'no schedule'} · {isPaused ? 'paused' : 'enabled'}</Text>
           <Text style={styles.muted}>{safeText(j.prompt).slice(0, 160)}</Text>
-          <View style={styles.row}>
-            <Button text={isPaused ? 'Resume' : 'Pause'} secondary icon="pause-outline" onPress={() => void togglePause(j)} />
-            <Button text="Run" secondary icon="play-outline" onPress={() => void runJob(j)} />
-            <Button text="Delete" secondary icon="trash-outline" onPress={() => removeJob(j)} />
-          </View>
+          {isConfirmingDelete ? (
+            <View style={styles.row}>
+              <Button text="Yakin Hapus" icon="trash-outline" disabled={Boolean(jobBusy)} onPress={() => void confirmAndRemoveJob(j)} />
+              <Button text="Batal" secondary disabled={Boolean(jobBusy)} onPress={() => setConfirmDeleteId(null)} />
+            </View>
+          ) : (
+            <View style={styles.row}>
+              <Button
+                text={jobBusy === 'pause' ? 'Updating…' : (isPaused ? 'Resume' : 'Pause')}
+                secondary
+                icon={isPaused ? 'play-circle-outline' : 'pause-outline'}
+                disabled={Boolean(jobBusy)}
+                onPress={() => void togglePause(j)}
+              />
+              <Button
+                text={jobBusy === 'run' ? 'Running…' : 'Run'}
+                secondary
+                icon="play-outline"
+                disabled={Boolean(jobBusy)}
+                onPress={() => void runJob(j)}
+              />
+              <Button
+                text={jobBusy === 'delete' ? 'Deleting…' : 'Delete'}
+                secondary
+                icon="trash-outline"
+                disabled={Boolean(jobBusy)}
+                onPress={() => setConfirmDeleteId(id)}
+              />
+            </View>
+          )}
         </Card>;
       })
     )}
@@ -5924,7 +6294,7 @@ function Empty({ title, body }: { title:string; body:string }) { const { styles 
 function Card({ children }: { children: React.ReactNode }) { const { styles } = useTheme(); return <View style={styles.card}>{children}</View>; }
 function Label({ text }: { text:string }) { const { styles } = useTheme(); return <Text style={styles.label}>{text}</Text>; }
 function Input(props: any) { const { colors, styles } = useTheme(); return <TextInput {...props} placeholderTextColor={colors.faint} style={[styles.input, props.multiline && { minHeight: 96, textAlignVertical: 'top' }, props.style]} />; }
-function Button({ text, icon, onPress, secondary }: { text:string; icon?: keyof typeof Ionicons.glyphMap; onPress?:()=>void; secondary?:boolean }) { const { colors, styles } = useTheme(); return <Pressable onPress={onPress} style={[styles.button, secondary && styles.buttonSecondary]}>{icon?<Ionicons name={icon} size={17} color={secondary ? colors.primary : '#ffffff'}/>:null}<Text style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{text}</Text></Pressable>; }
+function Button({ text, icon, onPress, secondary, disabled }: { text:string; icon?: keyof typeof Ionicons.glyphMap; onPress?:()=>void; secondary?:boolean; disabled?:boolean }) { const { colors, styles } = useTheme(); return <Pressable disabled={disabled} onPress={onPress} style={({ pressed }) => [styles.button, secondary && styles.buttonSecondary, disabled && { opacity: 0.45 }, pressed && !disabled && { opacity: 0.65, transform: [{ scale: 0.97 }] }]}>{icon?<Ionicons name={icon} size={17} color={secondary ? colors.primary : '#ffffff'}/>:null}<Text style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{text}</Text></Pressable>; }
 function Command({ text }: { text:string }) { const { styles } = useTheme(); return <Text style={styles.code}>{text}</Text>; }
 
 const styles = fallbackStyles;

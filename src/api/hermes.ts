@@ -508,9 +508,9 @@ export class HermesRpcClient {
       this.respondToServerRequest(prompt_id, { choice });
     }
     if (prompt_id && execution_generation !== undefined) {
-      return this.request('approval.respond', { session_id, choice, prompt_id, execution_generation }).catch(() => {});
+      return this.request('approval.respond', { session_id, choice, prompt_id, execution_generation });
     }
-    return this.request('approval.respond', { session_id, choice }).catch(() => {});
+    return this.request('approval.respond', { session_id, choice });
   }
   clarify(session_id: string, answer: string, prompt_id?: string, execution_generation?: number, qid = 'q0') {
     if (prompt_id) {
@@ -522,9 +522,9 @@ export class HermesRpcClient {
       });
     }
     if (prompt_id && execution_generation !== undefined) {
-      return this.request('clarify.respond', { session_id, answer, prompt_id, execution_generation }).catch(() => {});
+      return this.request('clarify.respond', { session_id, answer, prompt_id, execution_generation });
     }
-    return this.request('clarify.respond', { session_id, request_id: prompt_id, answer }).catch(() => {});
+    return this.request('clarify.respond', { session_id, request_id: prompt_id, answer });
   }
   close() { this.stopKeepAlive(); const ws = this.ws; if (ws) this.intentional.add(ws); ws?.close(); this.ws = undefined; }
 }

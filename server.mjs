@@ -19,6 +19,41 @@ const BACKEND_PORT = process.env.HERMES_PORT ? parseInt(process.env.HERMES_PORT,
 const BACKEND_HOST = process.env.HERMES_HOST || '127.0.0.1';
 const DEFAULT_COCKPIT_PROFILE = process.env.HERMES_PROFILE || 'hermes-cockpit';
 
+async function requireDashboardAuth(req, res) {
+  const cookie = req.headers.cookie || '';
+  const authorization = req.headers.authorization || '';
+  if (!cookie && !authorization) {
+    const body = JSON.stringify({ error: 'unauthenticated' });
+    res.writeHead(401, {
+      ...baseHeaders(),
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store'
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return false;
+  }
+  try {
+    const authRes = await fetch(`http://${BACKEND_HOST}:${BACKEND_PORT}/api/auth/me`, {
+      headers: {
+        ...(cookie ? { cookie } : {}),
+        ...(authorization ? { authorization } : {})
+      },
+      signal: AbortSignal.timeout(3000)
+    });
+    if (authRes.status === 200) return true;
+  } catch {}
+  const body = JSON.stringify({ error: 'unauthenticated' });
+  res.writeHead(401, {
+    ...baseHeaders(),
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store'
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+  return false;
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -435,7 +470,7 @@ function sendStatic(req, res, filePath) {
   stream.pipe(res);
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   // A dead client must never take the proxy down with an unhandled EPIPE.
   res.on('error', () => {});
   req.on('error', () => {});
@@ -451,8 +486,19 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/__crash' && req.method === 'POST') {
     let body = '';
-    req.on('data', c => { body += c; });
+    let aborted = false;
+    req.on('data', c => {
+      if (aborted) return;
+      body += c;
+      if (body.length > 65536) {
+        aborted = true;
+        res.writeHead(413, { 'Content-Type': 'text/plain' });
+        res.end('Payload too large');
+        try { req.destroy(); } catch {}
+      }
+    });
     req.on('end', () => {
+      if (aborted) return;
       try {
         const logDir = path.join(HERMES_HOME, 'logs');
         if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
@@ -466,6 +512,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/session-context') {
+    if (!(await requireDashboardAuth(req, res))) return;
     let prof = url.searchParams.get('profile') || DEFAULT_COCKPIT_PROFILE;
     if (prof === 'undefined' || prof === 'null' || !prof) {
       prof = DEFAULT_COCKPIT_PROFILE;
@@ -553,6 +600,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/active-sessions') {
+    if (!(await requireDashboardAuth(req, res))) return;
     const prof = url.searchParams.get('profile') || DEFAULT_COCKPIT_PROFILE;
     const payload = activeSessionsPayload(prof);
     res.writeHead(200, {
@@ -568,6 +616,7 @@ const server = http.createServer((req, res) => {
 
   // Dynamic Cyberpunk Voice Alert generation: /api/voice/announce?provider=...&model=...&reasoning=...
   if (pathname === '/api/voice/announce') {
+    if (!(await requireDashboardAuth(req, res))) return;
     const provider = (url.searchParams.get('provider') || '').trim();
     const model = (url.searchParams.get('model') || '').trim();
     const reasoning = (url.searchParams.get('reasoning') || '').trim();
@@ -633,6 +682,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/9router/telemetry') {
+    if (!(await requireDashboardAuth(req, res))) return;
     get9RouterTelemetryPayload().then(payload => {
       res.writeHead(200, {
         ...baseHeaders(),
