@@ -7,20 +7,26 @@ import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 
 import { HermesRestClient, HermesRpcClient, normalizeBaseUrl, prepareConnectionProfile } from './src/api/hermes';
-import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, TEXT_SCALE_EVENT } from './src/storage';
-import { lightColors, darkColors, createStyles, ThemeColors, radius, shadow } from './src/theme';
+import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadThemePreset, saveThemePreset, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, TEXT_SCALE_EVENT } from './src/storage';
+import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, isValidThemePreset, radius, shadow } from './src/theme';
 import { MarkdownView } from './src/MarkdownView';
 
 const ThemeContext = React.createContext<{
   colors: ThemeColors;
   styles: ReturnType<typeof createStyles>;
   isDark: boolean;
+  themePreset: ThemePresetId;
   toggleTheme: () => void;
+  setThemePreset: (preset: ThemePresetId) => void;
+  openThemePicker: () => void;
 }>({
   colors: darkColors,
   styles: createStyles(darkColors, true),
   isDark: true,
+  themePreset: 'hermes',
   toggleTheme: () => {},
+  setThemePreset: () => {},
+  openThemePicker: () => {},
 });
 
 export const useTheme = () => React.useContext(ThemeContext);
@@ -417,6 +423,8 @@ function isUserFacingBriefMessage(message: Message): boolean {
 
 export default function App() {
   const [isDark, setIsDark] = useState(true);
+  const [themePreset, setThemePresetState] = useState<ThemePresetId>('hermes');
+  const [themePickerOpen, setThemePickerOpen] = useState(false);
   const { width: windowWidth } = useWindowDimensions();
   const isDesktop = windowWidth >= 960;
 
@@ -424,19 +432,22 @@ export default function App() {
     loadThemeMode().then(saved => {
       if (saved) setIsDark(saved === 'dark');
     });
+    loadThemePreset().then(saved => {
+      if (isValidThemePreset(saved)) setThemePresetState(saved);
+    });
   }, []);
 
-  // Keep the browser/PWA chrome in step with the in-app theme: the static shell
-  // is dark-only, so without this the status bar and overscroll stay dark when
-  // the user switches to the light palette.
+  const currentColors = useMemo(() => getThemeColors(themePreset, isDark), [themePreset, isDark]);
+
+  // Keep the browser/PWA chrome in step with the in-app theme & color preset.
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof document === 'undefined') return;
-    const bg = isDark ? '#0a0b0e' : '#f8fafd';
+    const bg = currentColors.bg;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', bg);
     document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
     document.body.style.backgroundColor = bg;
-  }, [isDark]);
+  }, [isDark, currentColors.bg]);
 
   const toggleTheme = useCallback(() => {
     setIsDark(prev => {
@@ -447,7 +458,16 @@ export default function App() {
     });
   }, []);
 
-  const currentColors = isDark ? darkColors : lightColors;
+  const setThemePreset = useCallback((next: ThemePresetId) => {
+    setThemePresetState(next);
+    saveThemePreset(next).catch(() => undefined);
+    Haptics.selectionAsync().catch(() => undefined);
+  }, []);
+
+  const openThemePicker = useCallback(() => {
+    setThemePickerOpen(true);
+  }, []);
+
   const currentStyles = useMemo(() => createStyles(currentColors, isDark), [currentColors, isDark]);
   const styles = currentStyles;
   const colors = currentColors;
@@ -1098,7 +1118,7 @@ export default function App() {
   }, [connect]);
 
   return (
-    <ThemeContext.Provider value={{ colors: currentColors, styles: currentStyles, isDark, toggleTheme }}>
+    <ThemeContext.Provider value={{ colors: currentColors, styles: currentStyles, isDark, themePreset, toggleTheme, setThemePreset, openThemePicker }}>
       <SafeAreaProvider>
         <SafeAreaView style={currentStyles.safe} edges={['top', 'bottom', 'left', 'right']}>
           <LinearGradient colors={currentColors.bgGradient} style={StyleSheet.absoluteFill} />
@@ -1321,6 +1341,68 @@ export default function App() {
             </View>
           </Modal>
 
+          {/* Theme Preset Picker Modal */}
+          <Modal visible={themePickerOpen} transparent animationType="fade" onRequestClose={() => setThemePickerOpen(false)}>
+            <Pressable style={styles.modelModalScrim} onPress={() => setThemePickerOpen(false)} />
+            <View style={[styles.modelModal, { maxHeight: '78%' }]}>
+              <View style={styles.rowBetween}>
+                <View>
+                  <Text style={styles.sectionTitle}>Theme &amp; Palette</Text>
+                  <Text style={styles.muted}>Folder Papers · 4-Stop Glassmorphism</Text>
+                </View>
+                <Pressable onPress={() => setThemePickerOpen(false)} style={styles.iconButton}>
+                  <Ionicons name="close-outline" size={22} color={colors.text} />
+                </Pressable>
+              </View>
+
+              <View style={[styles.rowBetween, { paddingVertical: 6 }]}>
+                <Text style={styles.label}>Appearance</Text>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  <Pressable
+                    onPress={() => { if (!isDark) toggleTheme(); }}
+                    style={[styles.miniPill, isDark && styles.miniPillActive]}
+                  >
+                    <Text style={[styles.miniPillText, { color: isDark ? colors.primary : colors.muted }]}>Dark</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => { if (isDark) toggleTheme(); }}
+                    style={[styles.miniPill, !isDark && styles.miniPillActive]}
+                  >
+                    <Text style={[styles.miniPillText, { color: !isDark ? colors.primary : colors.muted }]}>Light</Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              <ScrollView style={{ maxHeight: 390 }} showsVerticalScrollIndicator={false}>
+                {THEME_PRESETS.map((preset) => {
+                  const selected = themePreset === preset.id;
+                  return (
+                    <Pressable
+                      key={preset.id}
+                      onPress={() => {
+                        setThemePreset(preset.id);
+                      }}
+                      style={[styles.themePresetRow, selected && styles.themePresetRowActive]}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Text style={[styles.modelOptionTitle, selected && { color: colors.primary }]}>{preset.name}</Text>
+                          {selected ? <Ionicons name="checkmark-circle" size={16} color={colors.primary} /> : null}
+                        </View>
+                        <Text style={styles.modelOptionSub}>{preset.tag}</Text>
+                      </View>
+                      <View style={styles.themeSwatchWrap}>
+                        {preset.stops.map((hex) => (
+                          <View key={hex} style={[styles.themeSwatchChip, { backgroundColor: hex }]} />
+                        ))}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          </Modal>
+
           {/* New Profile Modal */}
           <Modal visible={newProfileModalOpen} transparent animationType="fade" onRequestClose={() => setNewProfileModalOpen(false)}>
             <Pressable style={styles.modelModalScrim} onPress={() => setNewProfileModalOpen(false)} />
@@ -1365,7 +1447,7 @@ function Header({
   onStatusPress: () => void;
   onBack?: () => void;
 }) {
-  const { colors, styles, isDark, toggleTheme } = useTheme();
+  const { colors, styles, isDark, toggleTheme, openThemePicker } = useTheme();
 
   return (
     <View style={styles.headerCompact}>
@@ -1381,9 +1463,13 @@ function Header({
         </View>
       </View>
 
-      {/* Right side: Switch night/light mode */}
+      {/* Right side: Palette picker + Switch night/light mode */}
       <View style={styles.headerRightRow}>
-        <Pressable onPress={toggleTheme} style={styles.themeToggleBtn}>
+        <Pressable onPress={openThemePicker} style={styles.themePresetBtn} accessibilityLabel="Pilih tema warna">
+          <Ionicons name="color-palette-outline" size={15} color={colors.primary} />
+          <View style={styles.themePresetDot} />
+        </Pressable>
+        <Pressable onPress={toggleTheme} style={styles.themeToggleBtn} accessibilityLabel="Toggle dark or light mode">
           <Ionicons name={isDark ? "sunny-outline" : "moon-outline"} size={17} color={isDark ? colors.warn : colors.primary} />
         </Pressable>
       </View>

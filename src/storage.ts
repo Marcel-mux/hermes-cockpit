@@ -91,6 +91,16 @@ export async function saveThemeMode(mode: 'light' | 'dark'): Promise<void> {
   await setItem(THEME_KEY, mode);
 }
 
+const THEME_PRESET_KEY = 'hermes-mobile.theme-preset.v1';
+
+export async function loadThemePreset(): Promise<string | null> {
+  return await getItem(THEME_PRESET_KEY);
+}
+
+export async function saveThemePreset(preset: string): Promise<void> {
+  await setItem(THEME_PRESET_KEY, preset);
+}
+
 const MSG_MODELS_KEY = 'hermes-mobile.message-models.v1';
 
 export async function loadMessageModels(): Promise<Record<string, string>> {
