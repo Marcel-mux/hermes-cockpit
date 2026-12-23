@@ -101,6 +101,9 @@ function SlidingThumb({ count, index, borderRadius = 6, inset = 3 }: { count: nu
   );
 }
 
+let nextSmoothModalId = 1;
+const openModalStack: Array<{ id: number; close: () => void }> = [];
+
 function SmoothModal({
   visible,
   onRequestClose,
@@ -123,9 +126,31 @@ function SmoothModal({
   const [mounted, setMounted] = useState(visible);
   const [phase, setPhase] = useState<'closed' | 'open' | 'closing'>(visible ? 'open' : 'closed');
   const mountedRef = useRef(visible);
+  const closeRef = useRef(onRequestClose);
+  closeRef.current = onRequestClose;
+  const modalIdRef = useRef<number>(0);
+  if (!modalIdRef.current) modalIdRef.current = nextSmoothModalId++;
   const timerRef = useRef<any>(null);
   const rafRef = useRef<number | null>(null);
   const raf2Ref = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!visible || !isWeb || typeof window === 'undefined') return;
+    const entry = { id: modalIdRef.current, close: () => closeRef.current() };
+    openModalStack.push(entry);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && openModalStack[openModalStack.length - 1]?.id === entry.id) {
+        e.preventDefault();
+        closeRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      const idx = openModalStack.findIndex(item => item.id === entry.id);
+      if (idx >= 0) openModalStack.splice(idx, 1);
+    };
+  }, [visible, isWeb]);
 
   useEffect(() => {
     if (!isWeb) {
@@ -832,7 +857,7 @@ export default function App() {
 
     const onTouchStart = (e: TouchEvent) => {
       const st = swipeStateRef.current;
-      if (st.status !== 'connected' || st.tab === 'home' || st.modalOpen) return;
+      if (st.status !== 'connected' || st.tab === 'home' || st.modalOpen || openModalStack.length > 0) return;
       if (e.touches.length !== 1) { tracking = false; return; }
       const bodyEl = document.getElementById('cockpit-main-body');
       if (!bodyEl || !bodyEl.contains(e.target as Node)) { tracking = false; return; }
@@ -945,21 +970,6 @@ export default function App() {
       modalOpen: Boolean(modelModalOpen || profileModalOpen || newProfileModalOpen || themePickerOpen),
     };
   }, [tab, settingsSubScreen, status, modelModalOpen, profileModalOpen, newProfileModalOpen, themePickerOpen]);
-
-  useEffect(() => {
-    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
-    if (!modelModalOpen && !profileModalOpen && !newProfileModalOpen && !themePickerOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setModelModalOpen(false);
-        setProfileModalOpen(false);
-        setNewProfileModalOpen(false);
-        setThemePickerOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modelModalOpen, profileModalOpen, newProfileModalOpen, themePickerOpen]);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<string>(REASONING_AUTO);
   const [streamingReasoning, setStreamingReasoning] = useState('');
@@ -1710,7 +1720,7 @@ export default function App() {
                       >
                         <View style={{ flex: 1 }}>
                           <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>{p.name}</Text>
-                          <Text style={styles.modelOptionSub}>{p.model || 'Model bawaan'} {p.is_default ? '· Primary' : ''}</Text>
+                          <Text style={styles.modelOptionSub}>{p.model || 'Default model'} {p.is_default ? '· Primary' : ''}</Text>
                         </View>
                         {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
                       </Pressable>
@@ -4344,7 +4354,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           ref={isDrawer ? undefined : sidebarSearchRef}
           value={drawerQuery}
           onChangeText={setDrawerQuery}
-          placeholder={drawerMode === 'cron' ? 'Search cron…' : (isDrawer ? 'Cari sesi…' : 'Search sessions… (Ctrl+K)')}
+          placeholder={drawerMode === 'cron' ? 'Search cron…' : (isDrawer ? 'Search sessions…' : 'Search sessions… (Ctrl+K)')}
           placeholderTextColor={colors.faint}
           style={styles.chatSearchInput}
         />
@@ -5317,7 +5327,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           <View style={styles.rowBetween}>
             <View style={styles.row}>
               <Button text="Cancel" secondary onPress={() => setRenameTarget(null)} />
-              <Button text={renaming ? 'Menyimpan…' : 'Save'} icon="checkmark-outline" onPress={() => void submitRename()} />
+              <Button text={renaming ? 'Saving…' : 'Save'} icon="checkmark-outline" onPress={() => void submitRename()} />
             </View>
             <Pressable
               onPress={() => {
@@ -5337,7 +5347,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 }
 
 function formatThoughtDuration(totalSeconds: number): string {
-  if (!totalSeconds || totalSeconds <= 0) return 'sebentar';
+  if (!totalSeconds || totalSeconds <= 0) return 'a moment';
   const mins = Math.floor(totalSeconds / 60);
   const secs = totalSeconds % 60;
   if (mins > 0 && secs > 0) return `${mins}m ${secs}s`;
@@ -5829,7 +5839,7 @@ function ActivitySummaryLine({
   return (
     <View style={styles.actionSummaryRow}>
       {isLive ? <View style={styles.actionLiveDot} /> : null}
-      <Text style={[styles.activityLine, isLive && { color: isDark ? '#60a5fa' : '#2563eb' }]} numberOfLines={1}>
+      <Text style={[styles.activityLine, isLive && { color: isDark ? colors.primary2 : colors.primary }]} numberOfLines={1}>
         {mainSummary}
       </Text>
     </View>
@@ -6379,7 +6389,7 @@ function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: (
   return <ScrollView contentContainerStyle={styles.screen}>
     <SubScreenBackBar onBack={onBack} />
     {loading ? <LoadingBlock label="Loading MCP…" /> : <>
-      <Card><View style={styles.rowBetween}><Text style={styles.sectionTitle}>Server</Text><Text style={styles.listSub}>{servers.length} terpasang</Text></View>{err?<Text style={styles.error}>{err}</Text>:null}{notice?<Text style={notice.includes('failed')?styles.error:styles.success}>{notice}</Text>:null}{servers.length===0?<Text style={styles.muted}>No MCP servers installed yet.</Text>:servers.map(s=><View key={s.name} style={styles.compactListItem}><Pressable onPress={()=>setExpanded(expanded===s.name?'':s.name)} style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(s.name)}</Text><Text style={styles.listSub} numberOfLines={1}>{serverSub(s)}</Text></View><View style={[styles.statusDot, s.enabled===false && styles.statusDotOff]} /><Ionicons name="chevron-forward" size={18} color={colors.muted} /></Pressable>{expanded===s.name?<View style={styles.detailsPanel}>{s.env&&Object.keys(s.env).length?<Text style={styles.muted}>env: {Object.keys(s.env).join(', ')}</Text>:null}<View style={styles.row}><Button text="Tes" secondary icon="flash-outline" onPress={()=>void test(s.name)}/><Button text={s.enabled===false?'Enable':'Disable'} secondary icon="power-outline" onPress={async()=>{await rest?.setMcpEnabled(s.name,s.enabled===false); await load();}}/><Button text="Delete" secondary icon="trash-outline" onPress={()=>remove(s.name)}/></View></View>:null}</View>)}</Card>
+      <Card><View style={styles.rowBetween}><Text style={styles.sectionTitle}>Server</Text><Text style={styles.listSub}>{servers.length} installed</Text></View>{err?<Text style={styles.error}>{err}</Text>:null}{notice?<Text style={notice.includes('failed')?styles.error:styles.success}>{notice}</Text>:null}{servers.length===0?<Text style={styles.muted}>No MCP servers installed yet.</Text>:servers.map(s=><View key={s.name} style={styles.compactListItem}><Pressable onPress={()=>setExpanded(expanded===s.name?'':s.name)} style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(s.name)}</Text><Text style={styles.listSub} numberOfLines={1}>{serverSub(s)}</Text></View><View style={[styles.statusDot, s.enabled===false && styles.statusDotOff]} /><Ionicons name="chevron-forward" size={18} color={colors.muted} /></Pressable>{expanded===s.name?<View style={styles.detailsPanel}>{s.env&&Object.keys(s.env).length?<Text style={styles.muted}>env: {Object.keys(s.env).join(', ')}</Text>:null}<View style={styles.row}><Button text="Test" secondary icon="flash-outline" onPress={()=>void test(s.name)}/><Button text={s.enabled===false?'Enable':'Disable'} secondary icon="power-outline" onPress={async()=>{await rest?.setMcpEnabled(s.name,s.enabled===false); await load();}}/><Button text="Delete" secondary icon="trash-outline" onPress={()=>remove(s.name)}/></View></View>:null}</View>)}</Card>
       <Card><Text style={styles.sectionTitle}>Tambah server</Text><Label text="Name"/><Input value={name} onChangeText={setName} placeholder="filesystem"/><View style={styles.row}><Button text="HTTP" secondary={transport!=='http'} icon="globe-outline" onPress={()=>setTransport('http')}/><Button text="Stdio" secondary={transport!=='stdio'} icon="terminal-outline" onPress={()=>setTransport('stdio')}/></View>{transport==='http'?<><Label text="URL"/><Input value={url} onChangeText={setUrl} placeholder="https://example.com/mcp" autoCapitalize="none"/></>:<><Label text="Command"/><Input value={command} onChangeText={setCommand} placeholder="npx" autoCapitalize="none"/><Label text="Args"/><Input value={args} onChangeText={setArgs} placeholder="-y @modelcontextprotocol/server-filesystem" autoCapitalize="none"/></>}<Label text="Auth header/value (optional)"/><Input value={auth} onChangeText={setAuth} placeholder="Bearer ..." autoCapitalize="none" secureTextEntry/><Label text="Env JSON"/><Input value={env} onChangeText={setEnv} multiline/><Button text="Tambah server" icon="add-outline" onPress={create}/></Card>
       <Card>
         <View style={styles.rowBetween}>

@@ -17,7 +17,14 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8088;
 const HOST = process.env.HOST || '0.0.0.0';
 const BACKEND_PORT = process.env.HERMES_PORT ? parseInt(process.env.HERMES_PORT, 10) : 9119;
 const BACKEND_HOST = process.env.HERMES_HOST || '127.0.0.1';
+const NINEROUTER_URL = (process.env.NINEROUTER_URL || 'http://127.0.0.1:20128').replace(/\/+$/, '');
 const DEFAULT_COCKPIT_PROFILE = process.env.HERMES_PROFILE || 'hermes-cockpit';
+const RESOLVED_DIST_DIR = path.resolve(DIST_DIR);
+const CRASH_LOG_MAX_BYTES = 1024 * 1024;
+const CRASH_RATE_WINDOW_MS = 60_000;
+const CRASH_RATE_MAX = 10;
+const crashHitsByIp = new Map();
+const TTS_CACHE_MAX_FILES = 30;
 
 async function requireDashboardAuth(req, res) {
   const cookie = req.headers.cookie || '';
@@ -95,7 +102,8 @@ const IMMUTABLE_RE = /[\/\\]_expo[\/\\]static[\/\\]|[\/\\]assets[\/\\]|-[0-9a-f]
 
 const baseHeaders = () => ({
   'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer'
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY'
 });
 
 function cacheControlFor(filePath) {
@@ -243,7 +251,7 @@ async function get9RouterTelemetryPayload() {
 
       await Promise.allSettled(targetActive.map(async c => {
         try {
-          const res = await fetch('http://127.0.0.1:20128/api/usage/' + c.id, {
+          const res = await fetch(`${NINEROUTER_URL}/api/usage/${encodeURIComponent(String(c.id))}`, {
             headers: { 'x-9r-cli-token': cliToken },
             signal: AbortSignal.timeout(3500)
           });
@@ -476,7 +484,19 @@ const server = http.createServer(async (req, res) => {
   req.on('error', () => {});
 
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = decodeURIComponent(url.pathname);
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    res.writeHead(400, { ...baseHeaders(), 'Content-Type': 'text/plain' });
+    res.end('Bad Request');
+    return;
+  }
+  if (pathname.includes('\0')) {
+    res.writeHead(400, { ...baseHeaders(), 'Content-Type': 'text/plain' });
+    res.end('Bad Request');
+    return;
+  }
 
   if (pathname === '/') {
     const ua = String(req.headers['user-agent'] || '');
@@ -485,6 +505,22 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/__crash' && req.method === 'POST') {
+    if (!(await requireDashboardAuth(req, res))) return;
+    const ip = String(req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const prev = (crashHitsByIp.get(ip) || []).filter(t => now - t < CRASH_RATE_WINDOW_MS);
+    if (prev.length >= CRASH_RATE_MAX) {
+      res.writeHead(429, { ...baseHeaders(), 'Content-Type': 'text/plain' });
+      res.end('Too Many Requests');
+      return;
+    }
+    prev.push(now);
+    crashHitsByIp.set(ip, prev);
+    if (crashHitsByIp.size > 512) {
+      for (const [k, ts] of crashHitsByIp) {
+        if (!ts.some(t => now - t < CRASH_RATE_WINDOW_MS)) crashHitsByIp.delete(k);
+      }
+    }
     let body = '';
     let aborted = false;
     req.on('data', c => {
@@ -492,7 +528,7 @@ const server = http.createServer(async (req, res) => {
       body += c;
       if (body.length > 65536) {
         aborted = true;
-        res.writeHead(413, { 'Content-Type': 'text/plain' });
+        res.writeHead(413, { ...baseHeaders(), 'Content-Type': 'text/plain' });
         res.end('Payload too large');
         try { req.destroy(); } catch {}
       }
@@ -502,10 +538,14 @@ const server = http.createServer(async (req, res) => {
       try {
         const logDir = path.join(HERMES_HOME, 'logs');
         if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
-        fs.appendFileSync(path.join(logDir, 'app-crash.log'),
+        const logFile = path.join(logDir, 'app-crash.log');
+        if (fs.existsSync(logFile) && fs.statSync(logFile).size >= CRASH_LOG_MAX_BYTES) {
+          fs.renameSync(logFile, `${logFile}.1`);
+        }
+        fs.appendFileSync(logFile,
           new Date().toISOString() + ' ' + String(req.headers['user-agent'] || '').slice(0, 80) + '\n' + body.slice(0, 40000) + '\n-----\n');
       } catch (e) {}
-      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.writeHead(200, { ...baseHeaders(), 'Content-Type': 'text/plain' });
       res.end('ok');
     });
     return;
@@ -617,9 +657,10 @@ const server = http.createServer(async (req, res) => {
   // Dynamic Cyberpunk Voice Alert generation: /api/voice/announce?provider=...&model=...&reasoning=...
   if (pathname === '/api/voice/announce') {
     if (!(await requireDashboardAuth(req, res))) return;
-    const provider = (url.searchParams.get('provider') || '').trim();
-    const model = (url.searchParams.get('model') || '').trim();
-    const reasoning = (url.searchParams.get('reasoning') || '').trim();
+    const sanitizeParam = (v) => String(v || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80);
+    const provider = sanitizeParam(url.searchParams.get('provider'));
+    const model = sanitizeParam(url.searchParams.get('model'));
+    const reasoning = sanitizeParam(url.searchParams.get('reasoning'));
     
     // Clean text: strip prefixes like '9router-', 'custom:', 'ag/', 'cbai/', 'cf/', 'oc/', 'bt/', 'clv/', 'or/', 'tokenharbor/'
     let cleanProvider = provider
@@ -675,6 +716,19 @@ const server = http.createServer(async (req, res) => {
         const fallback = path.join(DIST_DIR, 'sounds', 'processing.mp3');
         sendAudioFile(fallback);
       } else {
+        try {
+          const soundsDir = path.join(DIST_DIR, 'sounds');
+          const cached = fs.readdirSync(soundsDir)
+            .filter(f => /^ann_[0-9a-f]+\.mp3$/.test(f))
+            .map(f => {
+              const p = path.join(soundsDir, f);
+              return { p, mtime: fs.statSync(p).mtimeMs };
+            })
+            .sort((a, b) => b.mtime - a.mtime);
+          for (const stale of cached.slice(TTS_CACHE_MAX_FILES)) {
+            try { fs.unlinkSync(stale.p); } catch {}
+          }
+        } catch {}
         sendAudioFile(cacheFile);
       }
     });
@@ -813,8 +867,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const filePath = path.join(DIST_DIR, pathname);
-  if (!filePath.startsWith(DIST_DIR)) {
+  const relPath = pathname.replace(/^\/+/, '');
+  const filePath = path.resolve(RESOLVED_DIST_DIR, relPath);
+  if (filePath !== RESOLVED_DIST_DIR && !filePath.startsWith(RESOLVED_DIST_DIR + path.sep)) {
     res.writeHead(403, baseHeaders());
     res.end('Forbidden');
     return;
