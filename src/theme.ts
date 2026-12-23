@@ -549,16 +549,27 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     knobOn: { transform: [{ translateX: 18 }] },
     loading: { borderWidth: 1, borderColor: c.stroke, backgroundColor: c.card, borderRadius: radius.lg, padding: 22, gap: 10, alignItems: 'center', justifyContent: 'center', ...cardSurfaceWeb },
     chatRoot: { flex: 1 },
-    // Clean integrated sub-bar right under header — zero double-stacked floating box
+    // Floating frosted-glass capsule matching composerDock & bottom tab bar (aligned to content edges)
     chatTopBar: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 10,
-      paddingHorizontal: 14,
+      paddingHorizontal: 12,
       paddingVertical: 8,
-      borderBottomWidth: 1,
+      marginTop: isDesktop ? 14 : 10,
+      marginBottom: 4,
+      borderRadius: 20,
+      borderWidth: 1,
       borderColor: hairline,
-      backgroundColor: chromeBg,
+      backgroundColor: c.composerBg,
+      zIndex: 10,
+      ...(Platform.OS === 'web'
+        ? (isDesktop
+            ? ({ width: 'calc(100% - 48px)', maxWidth: 820, alignSelf: 'center' } as any)
+            : ({ marginHorizontal: 14 } as any))
+        : { marginHorizontal: 14 }),
+      ...floatingChromeWeb,
+      ...chromeGlassWeb,
     },
     iconButton: { width: 32, height: 32, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent' },
     iconButtonHover: { backgroundColor: tonalHover },
@@ -677,11 +688,20 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
       flexDirection: 'row',
       alignItems: 'center',
       gap: 8,
-      paddingHorizontal: 14,
+      paddingHorizontal: 10,
       paddingVertical: 7,
-      borderBottomWidth: 1,
+      marginTop: 2,
+      marginBottom: 4,
+      borderRadius: 16,
+      borderWidth: 1,
       borderColor: hairline,
-      backgroundColor: isDark ? 'rgba(11, 13, 17, 0.56)' : 'rgba(245, 246, 248, 0.62)',
+      backgroundColor: c.composerBg,
+      zIndex: 9,
+      ...(Platform.OS === 'web'
+        ? (isDesktop
+            ? ({ width: 'calc(100% - 48px)', maxWidth: 820, alignSelf: 'center' } as any)
+            : ({ marginHorizontal: 14 } as any))
+        : { marginHorizontal: 14 }),
       ...chromeGlassWeb,
     },
     chatSearchInputWrapper: {
