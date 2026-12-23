@@ -876,8 +876,6 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      borderBottomWidth: 1,
-      borderColor: hairline,
       backgroundColor: chromeBg,
       zIndex: 20,
     },
