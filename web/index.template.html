@@ -5,6 +5,8 @@
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta id="cockpit-theme-color" name="theme-color" content="#0b0d11" />
+    <meta id="cockpit-theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8" />
+    <meta id="cockpit-theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d11" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -32,10 +34,13 @@
           root.style.setProperty('--cockpit-bg', bg);
           root.dataset.cockpitMode = isDark ? 'dark' : 'light';
           root.dataset.cockpitPreset = preset;
-          var m = document.getElementById('cockpit-theme-color') || document.querySelector('meta[name="theme-color"]');
-          if (m) {
-            m.content = bg;
-            m.setAttribute('content', bg);
+          var ids = ['cockpit-theme-color', 'cockpit-theme-color-light', 'cockpit-theme-color-dark'];
+          for (var i = 0; i < ids.length; i++) {
+            var m = document.getElementById(ids[i]);
+            if (m) {
+              m.content = bg;
+              m.setAttribute('content', bg);
+            }
           }
           var am = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
           if (am) am.setAttribute('content', 'black-translucent');

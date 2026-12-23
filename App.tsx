@@ -489,30 +489,36 @@ export default function App() {
       const appRoot = document.getElementById('root');
       if (appRoot) appRoot.style.backgroundColor = bg;
 
-      // Mutate the persistent theme-color tag in place (removing/re-adding triggers a #f8f9fe flash in Chrome Android).
-      let meta = document.getElementById('cockpit-theme-color') as HTMLMetaElement | null;
-      if (!meta) {
-        meta = document.querySelector('meta[name="theme-color"]') as HTMLMetaElement | null;
+      // Update default + media-scoped theme-color tags together so Chrome Android cannot fall back to #f8f9fe on resume.
+      const metaIds = ['cockpit-theme-color', 'cockpit-theme-color-light', 'cockpit-theme-color-dark'];
+      let metas = metaIds
+        .map((id) => document.getElementById(id) as HTMLMetaElement | null)
+        .filter((el): el is HTMLMetaElement => !!el);
+      if (!metas.length) {
+        metas = Array.from(document.querySelectorAll('meta[name="theme-color"]')) as HTMLMetaElement[];
       }
-      if (!meta) {
-        meta = document.createElement('meta');
+      if (!metas.length) {
+        const meta = document.createElement('meta');
         meta.id = 'cockpit-theme-color';
         meta.setAttribute('name', 'theme-color');
         document.head.appendChild(meta);
+        metas = [meta];
       }
+      const setAllMeta = (colorVal: string) => {
+        for (const m of metas) {
+          m.content = colorVal;
+          m.setAttribute('content', colorVal);
+        }
+      };
       if (nudge) {
-        // 1/255 imperceptible step forces Chromium to dispatch DidChangeThemeColor to the Android window.
-        const alt = nudgeHex(bg);
-        meta.content = alt;
-        meta.setAttribute('content', alt);
+        // 1/255 imperceptible step for ~60ms forces Chromium to dispatch DidChangeThemeColor to the Android window.
+        setAllMeta(nudgeHex(bg));
         if (rafId) cancelAnimationFrame(rafId);
         rafId = requestAnimationFrame(() => {
-          meta!.content = bg;
-          meta!.setAttribute('content', bg);
+          timers.push(window.setTimeout(() => setAllMeta(bg), 60));
         });
       } else {
-        meta.content = bg;
-        meta.setAttribute('content', bg);
+        setAllMeta(bg);
       }
 
       let appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
