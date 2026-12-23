@@ -66,14 +66,125 @@ const TABULAR_NUMS_STYLE: any = Platform.OS === 'web'
   ? { fontVariantNumeric: 'tabular-nums' }
   : { fontVariant: ['tabular-nums'] };
 
-function webEnterAnim(name: string, durationMs = 200): any {
+function webEnterAnim(name: string, durationMs = 220): any {
   if (Platform.OS !== 'web') return undefined;
   return {
     animationName: name,
     animationDuration: `${durationMs}ms`,
     animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
-    animationFillMode: 'both',
+    animationFillMode: 'backwards',
   };
+}
+
+function useModalSnapshot<T>(value: T | null): T | null {
+  const ref = useRef<T | null>(value);
+  if (value !== null && value !== undefined) ref.current = value;
+  return value !== null && value !== undefined ? value : ref.current;
+}
+
+function SmoothModal({
+  visible,
+  onRequestClose,
+  variant = 'dialog',
+  scrimStyle,
+  panelStyle,
+  panelNativeID,
+  children,
+}: {
+  visible: boolean;
+  onRequestClose: () => void;
+  variant?: 'sheet' | 'dialog' | 'drawer';
+  scrimStyle: any;
+  panelStyle: any;
+  panelNativeID?: string;
+  children: React.ReactNode;
+}) {
+  const isWeb = Platform.OS === 'web';
+  const exitMs = variant === 'sheet' ? 250 : variant === 'drawer' ? 230 : 190;
+  const [mounted, setMounted] = useState(visible);
+  const [phase, setPhase] = useState<'closed' | 'open' | 'closing'>(visible ? 'open' : 'closed');
+  const mountedRef = useRef(visible);
+  const timerRef = useRef<any>(null);
+  const rafRef = useRef<number | null>(null);
+  const raf2Ref = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isWeb) {
+      mountedRef.current = visible;
+      setMounted(visible);
+      setPhase(visible ? 'open' : 'closed');
+      return;
+    }
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    if (rafRef.current != null) { cancelAnimationFrame(rafRef.current); rafRef.current = null; }
+    if (raf2Ref.current != null) { cancelAnimationFrame(raf2Ref.current); raf2Ref.current = null; }
+
+    if (visible) {
+      mountedRef.current = true;
+      setMounted(true);
+      setPhase('closed');
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        raf2Ref.current = requestAnimationFrame(() => {
+          raf2Ref.current = null;
+          setPhase('open');
+        });
+      });
+    } else if (mountedRef.current) {
+      setPhase('closing');
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        mountedRef.current = false;
+        setMounted(false);
+        setPhase('closed');
+      }, exitMs);
+    }
+  }, [visible, isWeb, exitMs]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+      if (raf2Ref.current != null) cancelAnimationFrame(raf2Ref.current);
+    };
+  }, []);
+
+  if (!mounted && !visible) return null;
+  const nativeType = variant === 'sheet' ? 'slide' : 'fade';
+  const scrimNode = (
+    <View
+      style={scrimStyle}
+      pointerEvents={phase === 'closing' ? 'none' : 'auto'}
+      {...(isWeb ? ({ dataSet: { cockpitScrim: variant, cockpitState: phase } } as any) : {})}
+    >
+      <Pressable style={StyleSheet.absoluteFill} onPress={onRequestClose} />
+    </View>
+  );
+  const panelNode = (
+    <View
+      nativeID={panelNativeID}
+      style={panelStyle}
+      pointerEvents={phase === 'closing' ? 'none' : 'auto'}
+      {...(isWeb ? ({ dataSet: { cockpitPanel: variant, cockpitState: phase } } as any) : {})}
+    >
+      {children}
+    </View>
+  );
+  return (
+    <Modal visible={mounted || visible} transparent animationType={isWeb ? 'none' : nativeType} onRequestClose={onRequestClose}>
+      {variant === 'dialog' ? (
+        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 16 }}>
+          {scrimNode}
+          {panelNode}
+        </View>
+      ) : (
+        <>
+          {scrimNode}
+          {panelNode}
+        </>
+      )}
+    </Modal>
+  );
 }
 
 type ComposerAttachmentItem = {
@@ -661,7 +772,7 @@ export default function App() {
       const animName = tabAnimState.dir === 'right' ? `tabEnterRight${suffix}` : `tabEnterLeft${suffix}`;
       return {
         animationName: animName,
-        animationDuration: '260ms',
+        animationDuration: '280ms',
         animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
         animationFillMode: 'backwards',
       } as any;
@@ -1413,11 +1524,13 @@ export default function App() {
           </View>
 
           {/* Model Selection Bottom Sheet */}
-          <Modal visible={modelModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'slide'} onRequestClose={() => setModelModalOpen(false)}>
-            <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
-              <Pressable style={StyleSheet.absoluteFill} onPress={() => setModelModalOpen(false)} />
-            </Animated.View>
-            <View style={[styles.modelBottomSheet, webEnterAnim('sheetSlideUp', 230)]}>
+          <SmoothModal
+            visible={modelModalOpen}
+            onRequestClose={() => setModelModalOpen(false)}
+            variant="sheet"
+            scrimStyle={styles.modelModalScrim}
+            panelStyle={styles.modelBottomSheet}
+          >
               <View style={styles.sheetDragHandle} />
               <View style={styles.rowBetween}>
                 <View style={{ flex: 1 }}>
@@ -1532,16 +1645,16 @@ export default function App() {
                   })()}
                 </ScrollView>
               )}
-            </View>
-          </Modal>
+          </SmoothModal>
 
           {/* Profile Switcher Modal */}
-          <Modal visible={profileModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setProfileModalOpen(false)}>
-            <View style={styles.modalCenterWrap}>
-              <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
-                <Pressable style={StyleSheet.absoluteFill} onPress={() => setProfileModalOpen(false)} />
-              </Animated.View>
-              <View style={[styles.modelModal, { maxHeight: '76%' }, webEnterAnim('modalFadeIn', 200)]}>
+          <SmoothModal
+            visible={profileModalOpen}
+            onRequestClose={() => setProfileModalOpen(false)}
+            variant="dialog"
+            scrimStyle={styles.modelModalScrim}
+            panelStyle={[styles.modelModal, { maxHeight: '76%' }]}
+          >
                 <View style={styles.rowBetween}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.sectionTitle}>Switch Profile</Text>
@@ -1582,17 +1695,16 @@ export default function App() {
                   })}
                 </ScrollView>
                 <Button icon="add-outline" text="Create New Profile" secondary onPress={() => { setProfileModalOpen(false); setNewProfileModalOpen(true); }} />
-              </View>
-            </View>
-          </Modal>
+          </SmoothModal>
 
           {/* Theme Preset Picker Modal */}
-          <Modal visible={themePickerOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setThemePickerOpen(false)}>
-            <View style={styles.modalCenterWrap}>
-              <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
-                <Pressable style={StyleSheet.absoluteFill} onPress={() => setThemePickerOpen(false)} />
-              </Animated.View>
-              <View style={[styles.modelModal, { maxHeight: '80%' }, webEnterAnim('modalFadeIn', 200)]}>
+          <SmoothModal
+            visible={themePickerOpen}
+            onRequestClose={() => setThemePickerOpen(false)}
+            variant="dialog"
+            scrimStyle={styles.modelModalScrim}
+            panelStyle={[styles.modelModal, { maxHeight: '80%' }]}
+          >
                 <View style={styles.rowBetween}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.sectionTitle}>Theme &amp; palette</Text>
@@ -1671,17 +1783,16 @@ export default function App() {
                     );
                   })}
                 </ScrollView>
-              </View>
-            </View>
-          </Modal>
+          </SmoothModal>
 
           {/* New Profile Modal */}
-          <Modal visible={newProfileModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setNewProfileModalOpen(false)}>
-            <View style={styles.modalCenterWrap}>
-              <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
-                <Pressable style={StyleSheet.absoluteFill} onPress={() => setNewProfileModalOpen(false)} />
-              </Animated.View>
-              <View style={[styles.modelModal, { maxWidth: 420 }, webEnterAnim('modalFadeIn', 200)]}>
+          <SmoothModal
+            visible={newProfileModalOpen}
+            onRequestClose={() => setNewProfileModalOpen(false)}
+            variant="dialog"
+            scrimStyle={styles.modelModalScrim}
+            panelStyle={[styles.modelModal, { maxWidth: 420 }]}
+          >
                 <View style={styles.rowBetween}>
                   <Text style={styles.sectionTitle}>New Profile</Text>
                   <Pressable
@@ -1699,9 +1810,7 @@ export default function App() {
                 <Label text="Profile Name" />
                 <Input value={newProfileName} onChangeText={setNewProfileName} placeholder="misal: coder / bot" autoCapitalize="none" />
                 <Button icon="add" text={creatingProfile ? "Creating..." : "Create Profile"} onPress={createProfile} />
-              </View>
-            </View>
-          </Modal>
+          </SmoothModal>
         </View>
       </SafeAreaView>
     </SafeAreaProvider>
@@ -2312,7 +2421,9 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   }, [connected, onReconnect]);
   const [catalog, setCatalog] = useState<{ name: string; description: string }[]>([]);
   const [infoModal, setInfoModal] = useState<{ title: string; body: string } | null>(null);
+  const infoModalView = useModalSnapshot(infoModal);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
+  const deleteTargetView = useModalSnapshot(deleteTarget);
   const [deleting, setDeleting] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -3516,18 +3627,22 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   const refresh = async () => loadSessions(true, DRAWER_MIN_VISIBLE_SESSIONS, 'chats');
   useEffect(() => { refresh().catch(e => setErr(e.message)); }, [rest]);
 
+  const drawerCloseTimerRef = useRef<any>(null);
   const openDrawer = useCallback(() => {
+    if (drawerCloseTimerRef.current) { clearTimeout(drawerCloseTimerRef.current); drawerCloseTimerRef.current = null; }
     setDrawerMode('chats');
     setDrawerVisible(true);
     void syncRunningSessions();
-    drawerSlideAnim.setValue(0);
-    Animated.spring(drawerSlideAnim, {
-      toValue: 1,
-      damping: 24,
-      stiffness: 220,
-      mass: 0.8,
-      useNativeDriver: false,
-    }).start();
+    if (Platform.OS !== 'web') {
+      drawerSlideAnim.setValue(0);
+      Animated.spring(drawerSlideAnim, {
+        toValue: 1,
+        damping: 24,
+        stiffness: 220,
+        mass: 0.8,
+        useNativeDriver: false,
+      }).start();
+    }
     loadSessions(false, DRAWER_MIN_VISIBLE_SESSIONS, 'chats').catch(e => setErr(e.message));
   }, [loadSessions, drawerSlideAnim, syncRunningSessions]);
 
@@ -3539,6 +3654,17 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   }, [openDrawerSignal, openDrawer]);
 
   const closeDrawer = useCallback((afterClose?: () => void) => {
+    if (Platform.OS === 'web') {
+      setDrawerVisible(false);
+      if (drawerCloseTimerRef.current) clearTimeout(drawerCloseTimerRef.current);
+      if (afterClose) {
+        drawerCloseTimerRef.current = setTimeout(() => {
+          drawerCloseTimerRef.current = null;
+          afterClose();
+        }, 220);
+      }
+      return;
+    }
     Animated.timing(drawerSlideAnim, {
       toValue: 0,
       duration: 210,
@@ -3551,6 +3677,10 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       }
     });
   }, [drawerSlideAnim]);
+
+  useEffect(() => () => {
+    if (drawerCloseTimerRef.current) clearTimeout(drawerCloseTimerRef.current);
+  }, []);
 
   const drawerTranslateX = drawerSlideAnim.interpolate({
     inputRange: [0, 1],
@@ -5048,11 +5178,14 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     </View>
     </View>
     </Animated.View>
-    <Modal visible={drawerVisible} transparent animationType="none" onRequestClose={() => closeDrawer()}>
-      <Animated.View style={[styles.drawerScrim, { opacity: scrimOpacity }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={() => closeDrawer()} />
-      </Animated.View>
-      <Animated.View nativeID="cockpit-drawer" style={[styles.drawer, { transform: [{ translateX: drawerTranslateX }] }]}>
+    <SmoothModal
+      visible={drawerVisible}
+      onRequestClose={() => closeDrawer()}
+      variant="drawer"
+      scrimStyle={[styles.drawerScrim, Platform.OS !== 'web' && { opacity: scrimOpacity }]}
+      panelStyle={[styles.drawer, Platform.OS !== 'web' && { transform: [{ translateX: drawerTranslateX }] }]}
+      panelNativeID="cockpit-drawer"
+    >
         <View style={styles.rowBetween}>
           <Text style={styles.sectionTitle}>Sessions</Text>
           <Pressable
@@ -5093,53 +5226,51 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             })}
           </View>
         </View>
-      </Animated.View>
-    </Modal>
+    </SmoothModal>
 
-    <Modal visible={!!infoModal} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setInfoModal(null)}>
-      <View style={styles.modalCenterWrap}>
-        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setInfoModal(null)} />
-        </Animated.View>
-        <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
-          <Text style={styles.sectionTitle}>{infoModal?.title}</Text>
-          <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ paddingBottom: 6 }}>
-            <Text style={styles.text} selectable>{infoModal?.body || ''}</Text>
-          </ScrollView>
-          <Button text="Close" secondary onPress={() => setInfoModal(null)} />
-        </View>
+    <SmoothModal
+      visible={!!infoModal}
+      onRequestClose={() => setInfoModal(null)}
+      variant="dialog"
+      scrimStyle={styles.drawerScrim}
+      panelStyle={styles.renameModal}
+    >
+      <Text style={styles.sectionTitle}>{infoModalView?.title}</Text>
+      <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ paddingBottom: 6 }}>
+        <Text style={styles.text} selectable>{infoModalView?.body || ''}</Text>
+      </ScrollView>
+      <Button text="Close" secondary onPress={() => setInfoModal(null)} />
+    </SmoothModal>
+
+    <SmoothModal
+      visible={!!deleteTarget}
+      onRequestClose={() => setDeleteTarget(null)}
+      variant="dialog"
+      scrimStyle={styles.drawerScrim}
+      panelStyle={styles.renameModal}
+    >
+      <Text style={styles.sectionTitle}>Delete chat?</Text>
+      <Text style={styles.muted}>“{deleteTargetView?.title}” will be permanently deleted from Hermes. This cannot be undone.</Text>
+      <View style={styles.row}>
+        <Button text="Cancel" secondary onPress={() => setDeleteTarget(null)} />
+        <Pressable
+          disabled={deleting}
+          onPress={() => void confirmDelete()}
+          style={({ pressed }: any) => [styles.deleteDangerBtn, deleting && { opacity: 0.5 }, pressed && { opacity: 0.72, transform: [{ scale: 0.97 }] }]}
+        >
+          <Ionicons name="trash-outline" size={16} color={colors.bad} />
+          <Text style={styles.deleteDangerText}>{deleting ? 'Deleting…' : 'Delete'}</Text>
+        </Pressable>
       </View>
-    </Modal>
+    </SmoothModal>
 
-    <Modal visible={!!deleteTarget} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setDeleteTarget(null)}>
-      <View style={styles.modalCenterWrap}>
-        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setDeleteTarget(null)} />
-        </Animated.View>
-        <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
-          <Text style={styles.sectionTitle}>Delete chat?</Text>
-          <Text style={styles.muted}>“{deleteTarget?.title}” will be permanently deleted from Hermes. This cannot be undone.</Text>
-          <View style={styles.row}>
-            <Button text="Cancel" secondary onPress={() => setDeleteTarget(null)} />
-            <Pressable
-              disabled={deleting}
-              onPress={() => void confirmDelete()}
-              style={({ pressed }: any) => [styles.deleteDangerBtn, deleting && { opacity: 0.5 }, pressed && { opacity: 0.72, transform: [{ scale: 0.97 }] }]}
-            >
-              <Ionicons name="trash-outline" size={16} color={colors.bad} />
-              <Text style={styles.deleteDangerText}>{deleting ? 'Deleting…' : 'Delete'}</Text>
-            </Pressable>
-          </View>
-        </View>
-      </View>
-    </Modal>
-
-    <Modal visible={!!renameTarget} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setRenameTarget(null)}>
-      <View style={styles.modalCenterWrap}>
-        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setRenameTarget(null)} />
-        </Animated.View>
-        <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
+    <SmoothModal
+      visible={!!renameTarget}
+      onRequestClose={() => setRenameTarget(null)}
+      variant="dialog"
+      scrimStyle={styles.drawerScrim}
+      panelStyle={styles.renameModal}
+    >
           <Text style={styles.sectionTitle}>Edit</Text>
           <Text style={styles.muted}>Rename this session or delete the conversation.</Text>
           <TextInput
@@ -5170,9 +5301,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               <Text style={styles.deleteDangerText}>Delete</Text>
             </Pressable>
           </View>
-        </View>
-      </View>
-    </Modal>
+    </SmoothModal>
   </View>;
 }
 
@@ -5206,13 +5335,14 @@ function ThinkingProcessCard({
   const [expanded, setExpanded] = useState(true);
   const streamScrollRef = useRef<any>(null);
 
-  const enterAnim = useRef(new Animated.Value(0)).current;
+  const enterAnim = useRef(new Animated.Value(Platform.OS === 'web' ? 1 : 0)).current;
   useEffect(() => {
+    if (Platform.OS === 'web') return;
     Animated.timing(enterAnim, {
       toValue: 1,
       duration: 200,
       easing: Easing.out(Easing.cubic),
-      useNativeDriver: Platform.OS !== 'web',
+      useNativeDriver: true,
     }).start();
   }, [enterAnim]);
 
@@ -5257,7 +5387,7 @@ function ThinkingProcessCard({
   }
 
   return (
-    <Animated.View style={[styles.thinkingCard, { opacity: enterAnim }]}>
+    <Animated.View style={[styles.thinkingCard, Platform.OS === 'web' ? webEnterAnim('searchBarEnter', 200) : { opacity: enterAnim }]}>
       <Pressable
         onPress={() => setExpanded(false)}
         style={({ pressed }: any) => [styles.thinkingHeaderRow, pressed && { opacity: 0.7 }]}
@@ -5435,13 +5565,14 @@ const MessageBubble = memo(function MessageBubble({
     } catch {}
   };
 
-  const enterAnim = useRef(new Animated.Value(0)).current;
+  const enterAnim = useRef(new Animated.Value(Platform.OS === 'web' ? 1 : 0)).current;
   useEffect(() => {
+    if (Platform.OS === 'web') return;
     Animated.timing(enterAnim, {
       toValue: 1,
       duration: 220,
       easing: Easing.out(Easing.cubic),
-      useNativeDriver: Platform.OS !== 'web',
+      useNativeDriver: true,
     }).start();
   }, [enterAnim]);
 
@@ -5467,17 +5598,17 @@ const MessageBubble = memo(function MessageBubble({
         isUser && styles.messageWrapUser,
         isCurrentMatch && styles.messageHighlightActive,
         isAnyMatch && !isCurrentMatch && styles.messageHighlight,
-        {
-          opacity: enterAnim,
-          ...(Platform.OS !== 'web' ? {
-            transform: [{
-              translateY: enterAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [6, 0],
-              })
-            }]
-          } : {})
-        }
+        Platform.OS === 'web'
+          ? webEnterAnim('chatBubbleEnter', 220)
+          : {
+              opacity: enterAnim,
+              transform: [{
+                translateY: enterAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [6, 0],
+                })
+              }]
+            }
       ]}
     >
       <View style={[
@@ -5725,6 +5856,7 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
   const { colors, styles } = useTheme();
   const [delivered, setDelivered] = useState<PulseItem[]>(() => cachedDeliveredPulse);
   const [selected, setSelected] = useState<PulseItem | null>(null);
+  const selectedView = useModalSnapshot(selected);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -5830,33 +5962,32 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
           : <Empty title="No activity yet" body="Completed briefs and scheduled runs will appear here." />}
       {loadingMore ? <LoadingBlock label="Loading more…" /> : hasMore && shown.length ? <Text style={styles.mutedCenter}>Scroll to load more</Text> : null}
     </ScrollView>
-    <Modal visible={!!selected} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setSelected(null)}>
-      <View style={styles.modalCenterWrap}>
-        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setSelected(null)} />
-        </Animated.View>
-        <View style={[styles.briefModal, webEnterAnim('modalFadeIn', 200)]}>
-          <View style={styles.rowBetween}>
-            <Text style={[styles.sectionTitle, { flex: 1 }]} numberOfLines={2}>{selected?.title}</Text>
-            <Pressable
-              onPress={() => setSelected(null)}
-              style={({ pressed, hovered }: any) => [
-                styles.iconButton,
-                hovered && styles.iconButtonHover,
-                pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
-              ]}
-            >
-              <Ionicons name="close-outline" size={20} color={colors.text} />
-            </Pressable>
-          </View>
-          <Text style={styles.listSub}>{selected?.meta}</Text>
-          <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 12 }}>
-            <Text style={styles.text} selectable>{selected?.text}</Text>
-          </ScrollView>
-          {selected?.sourceId ? <Button text="Continue in chat" icon="chatbubble-outline" onPress={() => openChat(selected)} /> : null}
-        </View>
+    <SmoothModal
+      visible={!!selected}
+      onRequestClose={() => setSelected(null)}
+      variant="dialog"
+      scrimStyle={styles.drawerScrim}
+      panelStyle={styles.briefModal}
+    >
+      <View style={styles.rowBetween}>
+        <Text style={[styles.sectionTitle, { flex: 1 }]} numberOfLines={2}>{selectedView?.title}</Text>
+        <Pressable
+          onPress={() => setSelected(null)}
+          style={({ pressed, hovered }: any) => [
+            styles.iconButton,
+            hovered && styles.iconButtonHover,
+            pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+          ]}
+        >
+          <Ionicons name="close-outline" size={20} color={colors.text} />
+        </Pressable>
       </View>
-    </Modal>
+      <Text style={styles.listSub}>{selectedView?.meta}</Text>
+      <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 12 }}>
+        <Text style={styles.text} selectable>{selectedView?.text}</Text>
+      </ScrollView>
+      {selectedView?.sourceId ? <Button text="Continue in chat" icon="chatbubble-outline" onPress={() => openChat(selectedView)} /> : null}
+    </SmoothModal>
   </>;
 }
 
