@@ -988,8 +988,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     modelOptionSelected: { backgroundColor: tonalHover, borderColor: c.stroke },
     modelOptionTitle: { fontSize: 13, fontWeight: '600', color: c.text },
     modelOptionSub: { fontSize: 11, color: c.muted, marginTop: 1.5 },
-    logoRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-    logoMark: { width: 22, height: 22, borderRadius: 6 },
+    logoRow: { flexDirection: 'row', alignItems: 'center' },
     logoText: {
       fontFamily: Platform.select({ web: "'Rules Expanded', 'Collapse', sans-serif", default: 'sans-serif' }),
       fontSize: 12,

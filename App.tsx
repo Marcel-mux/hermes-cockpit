@@ -1783,7 +1783,6 @@ function Header({
           </Pressable>
         ) : null}
         <View style={styles.logoRow}>
-          <Image source={{ uri: '/icon-192.png' }} style={styles.logoMark} />
           <Text style={styles.logoText}>HERMES COCKPIT</Text>
         </View>
       </View>
