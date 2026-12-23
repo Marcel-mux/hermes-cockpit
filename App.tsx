@@ -1817,7 +1817,7 @@ function Header({
             hovered && styles.iconButtonHover,
             pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
           ]}
-          accessibilityLabel="Pilih tema warna"
+          accessibilityLabel="Choose color theme"
         >
           <Ionicons name="color-palette-outline" size={15} color={colors.primary} />
           <View style={styles.themePresetDot} />
@@ -1892,7 +1892,7 @@ function ConnectScreen({ isDesktop, profiles, active, status, error, statusPaylo
     lastUsedAt: Date.now()
   });
 
-  return <ScrollView contentContainerStyle={[styles.onboardingScreen, Platform.OS === 'web' && ({ paddingTop: 'max(16px, env(safe-area-inset-top, 16px))' } as any), isDesktop && { maxWidth: 480, width: '100%', alignSelf: 'center' }]}>
+  return <ScrollView contentContainerStyle={[styles.onboardingScreen, isDesktop && { maxWidth: 480, width: '100%', alignSelf: 'center' }]}>
     <View style={styles.hero}>
       <Text style={styles.eyebrow}>Hermes Cockpit</Text>
       <Text style={styles.heroTitle}>Pocket cockpit</Text>
@@ -2884,11 +2884,14 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       const onVisChange = () => {
         if (document.visibilityState === 'visible') void handleFocus();
       };
+      const onFocus = () => {
+        void handleFocus();
+      };
       document.addEventListener('visibilitychange', onVisChange);
-      window.addEventListener('focus', () => void handleFocus());
+      window.addEventListener('focus', onFocus);
       return () => {
         document.removeEventListener('visibilitychange', onVisChange);
-        window.removeEventListener('focus', () => void handleFocus());
+        window.removeEventListener('focus', onFocus);
       };
     }
     const sub = AppState.addEventListener('change', (state) => {
@@ -4532,7 +4535,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           renderMessages()
         ) : (
           <View style={styles.centerPane}>
-            <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: isDark ? 'rgba(59,130,246,0.12)' : 'rgba(0,82,255,0.08)', alignItems: 'center', justifyContent: 'center', marginBottom: 4 }}>
+            <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: colors.card2, alignItems: 'center', justifyContent: 'center', marginBottom: 4 }}>
               <Ionicons name="chatbubble-ellipses-outline" size={24} color={colors.muted} />
             </View>
             <Text style={styles.sectionTitle}>How can Hermes help?</Text>
@@ -4820,7 +4823,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                     gap: 8,
                     padding: 9,
                     borderRadius: 10,
-                    backgroundColor: selected ? (isDark ? 'rgba(59, 130, 246, 0.2)' : 'rgba(59, 130, 246, 0.1)') : (isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
+                    backgroundColor: selected ? colors.card2 : (isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
                     borderWidth: 1,
                     borderColor: selected ? colors.primary : colors.stroke
                   }, pressed && { opacity: 0.78 }]}
@@ -6340,13 +6343,13 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     ) : jobs.length === 0 ? (
       <Card><Text style={styles.muted}>Belum ada scheduled cron yang aktif.</Text></Card>
     ) : (
-      jobs.map(j => {
+      jobs.map((j, idx) => {
         const id = safeText(j.job_id || j.id);
         const scheduleText = safeText((j as any).schedule_display || (typeof j.schedule === 'object' ? (j.schedule as any).display : j.schedule));
         const isPaused = j.enabled === false || (j as any).state === 'paused' || (j as any).paused;
         const jobBusy = busyJob?.id === id ? busyJob.action : null;
         const isConfirmingDelete = confirmDeleteId === id;
-        return <Card key={id || makeId()}>
+        return <Card key={id || `cron-${idx}`}>
           <Text style={styles.listTitle}>{safeText(j.name || id)}</Text>
           <Text style={styles.listSub}>{scheduleText || 'no schedule'} · {isPaused ? 'paused' : 'enabled'}</Text>
           <Text style={styles.muted}>{safeText(j.prompt).slice(0, 160)}</Text>
