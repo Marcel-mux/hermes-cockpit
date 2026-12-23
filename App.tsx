@@ -82,6 +82,25 @@ function useModalSnapshot<T>(value: T | null): T | null {
   return value !== null && value !== undefined ? value : ref.current;
 }
 
+function SlidingThumb({ count, index, borderRadius = 6, inset = 3 }: { count: number; index: number; borderRadius?: number; inset?: number }) {
+  const { styles } = useTheme();
+  if (count <= 0 || index < 0) return null;
+  const widthPct = `${100 / count}%`;
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', top: inset, bottom: inset, left: inset, right: inset }}>
+      <View
+        style={[
+          styles.segmentedThumb,
+          { borderRadius, width: widthPct as any },
+          Platform.OS === 'web'
+            ? ({ transform: `translate3d(${index * 100}%, 0, 0)` } as any)
+            : { left: `${(index * 100) / count}%` as any },
+        ]}
+      />
+    </View>
+  );
+}
+
 function SmoothModal({
   visible,
   onRequestClose,
@@ -1560,6 +1579,11 @@ export default function App() {
                   {updatingReasoning ? <ActivityIndicator size="small" color={colors.primary} /> : null}
                 </View>
                 <View style={styles.reasoningRow}>
+                  <SlidingThumb
+                    count={REASONING_OPTIONS.length}
+                    index={Math.max(0, REASONING_OPTIONS.findIndex(o => o.value === (reasoningEffort || REASONING_AUTO)))}
+                    borderRadius={6}
+                  />
                   {REASONING_OPTIONS.map(opt => {
                     const active = (reasoningEffort || REASONING_AUTO) === opt.value;
                     return (
@@ -1568,8 +1592,7 @@ export default function App() {
                         onPress={() => selectReasoning(opt.value)}
                         style={({ pressed }: any) => [
                           styles.reasoningPill,
-                          active && styles.reasoningPillActive,
-                          pressed && { opacity: 0.8, transform: [{ scale: 0.97 }] },
+                          pressed && { opacity: 0.78, transform: [{ scale: 0.95 }] },
                         ]}
                       >
                         <Text style={[styles.reasoningPillText, active && styles.reasoningPillTextActive]}>
@@ -1722,12 +1745,12 @@ export default function App() {
                   </Pressable>
                 </View>
 
-                <View style={styles.drawerFilterRow}>
+                <View style={[styles.drawerFilterRow, { gap: 0 }]}>
+                  <SlidingThumb count={2} index={isDark ? 0 : 1} borderRadius={8} />
                   <Pressable
                     onPress={() => { if (!isDark) toggleTheme(); }}
                     style={({ pressed }: any) => [
                       styles.drawerFilterPill,
-                      isDark && styles.drawerFilterPillActive,
                       pressed && { opacity: 0.8 },
                     ]}
                   >
@@ -1740,7 +1763,6 @@ export default function App() {
                     onPress={() => { if (isDark) toggleTheme(); }}
                     style={({ pressed }: any) => [
                       styles.drawerFilterPill,
-                      !isDark && styles.drawerFilterPillActive,
                       pressed && { opacity: 0.8 },
                     ]}
                   >
@@ -4301,16 +4323,17 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         icon="add-outline"
         onPress={() => (isDrawer ? closeDrawer(() => { void newSession(); }) : void newSession())}
       />
-      <View style={styles.drawerFilterRow}>
+      <View style={[styles.drawerFilterRow, { gap: 0 }]}>
+        <SlidingThumb count={2} index={drawerMode === 'chats' ? 0 : 1} borderRadius={8} />
         <Pressable
           onPress={() => { setDrawerMode('chats'); void syncRunningSessions(); loadSessions(true, 0, 'chats').catch(e => setErr(e.message)); }}
-          style={({ pressed }: any) => [styles.drawerFilterPill, drawerMode === 'chats' && styles.drawerFilterPillActive, pressed && { opacity: 0.8 }]}
+          style={({ pressed }: any) => [styles.drawerFilterPill, pressed && { opacity: 0.8 }]}
         >
           <Text style={[styles.drawerFilterText, drawerMode !== 'chats' && { color: colors.muted }]}>Chat</Text>
         </Pressable>
         <Pressable
           onPress={() => { setDrawerMode('cron'); void syncRunningSessions(); loadSessions(true, 0, 'cron').catch(e => setErr(e.message)); }}
-          style={({ pressed }: any) => [styles.drawerFilterPill, drawerMode === 'cron' && styles.drawerFilterPillActive, pressed && { opacity: 0.8 }]}
+          style={({ pressed }: any) => [styles.drawerFilterPill, pressed && { opacity: 0.8 }]}
         >
           <Text style={[styles.drawerFilterText, drawerMode !== 'cron' && { color: colors.muted }]}>Cron</Text>
         </Pressable>
@@ -4406,6 +4429,11 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           ]}
         >
           <View style={styles.desktopNavRow}>
+            <SlidingThumb
+              count={tabs.length}
+              index={Math.max(0, tabs.findIndex(t => t.id === (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat')))}
+              borderRadius={8}
+            />
             {tabs.map(t => {
               const isActive = (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat') === t.id;
               return (
@@ -4414,7 +4442,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                   onPress={() => onSelectTab?.(t.id)}
                   style={({ pressed }: any) => [
                     styles.desktopNavBtn,
-                    isActive && styles.desktopNavBtnActive,
                     pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
                   ]}
                 >
@@ -5203,6 +5230,11 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         {renderSessionBrowser(true)}
         <View style={styles.drawerNavFooter} nativeID="cockpit-drawer-nav">
           <View style={styles.desktopNavRow}>
+            <SlidingThumb
+              count={tabs.length}
+              index={Math.max(0, tabs.findIndex(t => t.id === (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat')))}
+              borderRadius={8}
+            />
             {tabs.map(t => {
               const isActive = (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat') === t.id;
               return (
@@ -5214,7 +5246,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                   }}
                   style={({ pressed }: any) => [
                     styles.desktopNavBtn,
-                    isActive && styles.desktopNavBtnActive,
                     pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
                   ]}
                   accessibilityLabel={t.label}
@@ -7007,7 +7038,12 @@ function SettingsScreen({
         <View style={styles.groupedCard}>
           <View style={[styles.groupedRow, { justifyContent: 'space-between' }]}>
             <Text style={styles.listTitle}>Text size</Text>
-            <View style={[styles.drawerFilterRow, { width: 178, flexShrink: 0 }]}>
+            <View style={[styles.drawerFilterRow, { width: 178, flexShrink: 0, gap: 0 }]}>
+              <SlidingThumb
+                count={3}
+                index={Math.max(0, [{ v: 0.9 }, { v: 1 }, { v: 1.15 }].findIndex(o => o.v === textScale))}
+                borderRadius={8}
+              />
               {[{ v: 0.9, l: 'Small' }, { v: 1, l: 'Default' }, { v: 1.15, l: 'Large' }].map(opt => (
                 <Pressable
                   key={opt.v}
@@ -7015,7 +7051,6 @@ function SettingsScreen({
                   style={({ pressed }: any) => [
                     styles.drawerFilterPill,
                     { paddingVertical: 5 },
-                    textScale === opt.v && styles.drawerFilterPillActive,
                     pressed && { opacity: 0.78 },
                   ]}
                 >
