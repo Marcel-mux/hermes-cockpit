@@ -208,8 +208,9 @@
         pointer-events: none;
         z-index: 20;
       }
+      /* Align drawer "Sessions" row vertically with #cockpit-header "HERMES COCKPIT" in fullscreen */
       #cockpit-drawer {
-        padding-top: 18px !important;
+        padding-top: 52px !important;
         padding-bottom: max(12px, env(safe-area-inset-bottom, 12px)) !important;
       }
       /* iOS Safari standalone PWA renders behind the Dynamic Island/notch consistently */
@@ -220,7 +221,7 @@
           padding-right: max(14px, env(safe-area-inset-right, 14px)) !important;
         }
         #cockpit-drawer {
-          padding-top: max(18px, env(safe-area-inset-top, 18px)) !important;
+          padding-top: max(52px, calc(env(safe-area-inset-top, 0px) + 8px)) !important;
         }
       }
       #cockpit-bottom-tabbar {

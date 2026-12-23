@@ -816,7 +816,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     bubbleRoleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
     bubbleRole: { color: c.muted, fontSize: 10.5, fontWeight: '600', letterSpacing: 0.2 },
     drawerScrim: { ...StyleSheet.absoluteFillObject, backgroundColor: c.scrim, ...(Platform.OS === 'web' ? { backdropFilter: 'blur(6px)', WebkitBackdropFilter: 'blur(6px)' } as any : {}) },
-    drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, width: '84%', maxWidth: 330, backgroundColor: c.drawerBg, borderRightWidth: 1, borderColor: c.stroke, paddingTop: 18, paddingHorizontal: 14, gap: 12, ...sheetWeb, ...chromeGlassWeb },
+    drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, width: '84%', maxWidth: 330, backgroundColor: c.drawerBg, borderRightWidth: 1, borderColor: c.stroke, paddingTop: 52, paddingHorizontal: 14, gap: 12, ...sheetWeb, ...chromeGlassWeb },
     drawerItem: { flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 9.5, backgroundColor: 'transparent' },
     drawerItemSelected: { backgroundColor: tonalHover },
     drawerRenameBtn: { width: 32, height: 32, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent' },
