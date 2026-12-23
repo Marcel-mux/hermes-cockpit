@@ -458,45 +458,100 @@ export default function App() {
   const currentColors = useMemo(() => getThemeColors(themePreset, isDark), [themePreset, isDark]);
 
   // Keep browser/PWA status bar, notch area & Liquid Glass ambient wash in step with the active theme preset.
+  // Also re-nudge on app resume so Android Chrome WebAPK re-paints the cutout bar instead of sticking white.
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof document === 'undefined') return;
     const bg = currentColors.bg;
     const orbs = getThemeLiquidOrbs(themePreset, isDark);
-    const rootEl = document.documentElement;
-    rootEl.style.colorScheme = isDark ? 'dark' : 'light';
-    rootEl.style.backgroundColor = bg;
-    rootEl.dataset.cockpitMode = isDark ? 'dark' : 'light';
-    rootEl.dataset.cockpitPreset = themePreset;
-    rootEl.style.setProperty('--cockpit-bg', bg);
-    rootEl.style.setProperty('--cockpit-primary', currentColors.primary);
-    rootEl.style.setProperty('--cockpit-primary2', currentColors.primary2);
-    rootEl.style.setProperty('--cockpit-wash', orbs[0]);
-    rootEl.style.setProperty('--cockpit-wash-edge', orbs[1]);
-    document.body.style.backgroundColor = bg;
-    const appRoot = document.getElementById('root');
-    if (appRoot) appRoot.style.backgroundColor = bg;
+    const nudgeHex = (hex: string): string => {
+      const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+      if (!m) return hex;
+      const b = parseInt(m[1].slice(4, 6), 16);
+      const nextB = b > 0 ? b - 1 : 1;
+      return `#${m[1].slice(0, 4)}${nextB.toString(16).padStart(2, '0')}`;
+    };
 
-    // Mutate the persistent theme-color tag in place (removing/re-adding triggers a #f8f9fe flash in Chrome Android).
-    let meta = document.getElementById('cockpit-theme-color') as HTMLMetaElement | null;
-    if (!meta) {
-      meta = document.querySelector('meta[name="theme-color"]') as HTMLMetaElement | null;
-    }
-    if (!meta) {
-      meta = document.createElement('meta');
-      meta.id = 'cockpit-theme-color';
-      meta.setAttribute('name', 'theme-color');
-      document.head.appendChild(meta);
-    }
-    meta.content = bg;
-    meta.setAttribute('content', bg);
+    const timers: number[] = [];
+    let rafId = 0;
 
-    let appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (!appleMeta) {
-      appleMeta = document.createElement('meta');
-      appleMeta.setAttribute('name', 'apple-mobile-web-app-status-bar-style');
-      document.head.appendChild(appleMeta);
-    }
-    appleMeta.setAttribute('content', 'black-translucent');
+    const applyChrome = (nudge = false) => {
+      const rootEl = document.documentElement;
+      rootEl.style.colorScheme = isDark ? 'dark' : 'light';
+      rootEl.style.backgroundColor = bg;
+      rootEl.dataset.cockpitMode = isDark ? 'dark' : 'light';
+      rootEl.dataset.cockpitPreset = themePreset;
+      rootEl.style.setProperty('--cockpit-bg', bg);
+      rootEl.style.setProperty('--cockpit-primary', currentColors.primary);
+      rootEl.style.setProperty('--cockpit-primary2', currentColors.primary2);
+      rootEl.style.setProperty('--cockpit-wash', orbs[0]);
+      rootEl.style.setProperty('--cockpit-wash-edge', orbs[1]);
+      document.body.style.backgroundColor = bg;
+      const appRoot = document.getElementById('root');
+      if (appRoot) appRoot.style.backgroundColor = bg;
+
+      // Mutate the persistent theme-color tag in place (removing/re-adding triggers a #f8f9fe flash in Chrome Android).
+      let meta = document.getElementById('cockpit-theme-color') as HTMLMetaElement | null;
+      if (!meta) {
+        meta = document.querySelector('meta[name="theme-color"]') as HTMLMetaElement | null;
+      }
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.id = 'cockpit-theme-color';
+        meta.setAttribute('name', 'theme-color');
+        document.head.appendChild(meta);
+      }
+      if (nudge) {
+        // 1/255 imperceptible step forces Chromium to dispatch DidChangeThemeColor to the Android window.
+        const alt = nudgeHex(bg);
+        meta.content = alt;
+        meta.setAttribute('content', alt);
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          meta!.content = bg;
+          meta!.setAttribute('content', bg);
+        });
+      } else {
+        meta.content = bg;
+        meta.setAttribute('content', bg);
+      }
+
+      let appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+      if (!appleMeta) {
+        appleMeta = document.createElement('meta');
+        appleMeta.setAttribute('name', 'apple-mobile-web-app-status-bar-style');
+        document.head.appendChild(appleMeta);
+      }
+      appleMeta.setAttribute('content', 'black-translucent');
+    };
+
+    const clearPending = () => {
+      while (timers.length) window.clearTimeout(timers.pop());
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const onResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      clearPending();
+      applyChrome(true);
+      timers.push(window.setTimeout(() => applyChrome(true), 150));
+      timers.push(window.setTimeout(() => applyChrome(true), 380));
+    };
+
+    applyChrome(false);
+    document.addEventListener('visibilitychange', onResume);
+    document.addEventListener('fullscreenchange', onResume);
+    window.addEventListener('pageshow', onResume);
+    window.addEventListener('focus', onResume);
+    return () => {
+      clearPending();
+      document.removeEventListener('visibilitychange', onResume);
+      document.removeEventListener('fullscreenchange', onResume);
+      window.removeEventListener('pageshow', onResume);
+      window.removeEventListener('focus', onResume);
+    };
   }, [isDark, themePreset, currentColors.bg, currentColors.primary, currentColors.primary2]);
 
   const toggleTheme = useCallback(() => {
