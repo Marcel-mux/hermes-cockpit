@@ -4597,11 +4597,11 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         <Text numberOfLines={1} style={{ flex: 1, fontSize: 11.5, color: colors.text }}>
           Queued: {queuedAdmission.text.slice(0, 70)}
         </Text>
-        <Pressable onPress={() => void steerQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, backgroundColor: colors.primary }, pressed && { opacity: 0.75 }]}>
-          <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.primaryInk }}>Kirim sekarang</Text>
+        <Pressable onPress={() => void steerQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, backgroundColor: isDark && colors.primary.toLowerCase() === '#3b82f6' ? '#2563eb' : colors.primary }, pressed && { opacity: 0.75 }]}>
+          <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.primaryInk }}>Send now</Text>
         </Pressable>
         <Pressable onPress={() => void cancelQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1, borderColor: colors.bad }, pressed && { opacity: 0.75 }]}>
-          <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.bad }}>Batal</Text>
+          <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.bad }}>Cancel</Text>
         </Pressable>
       </View>
     ) : null}
