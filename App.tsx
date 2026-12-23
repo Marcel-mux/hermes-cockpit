@@ -473,13 +473,22 @@ export default function App() {
     rootEl.style.setProperty('--cockpit-wash', orbs[0]);
     rootEl.style.setProperty('--cockpit-wash-edge', orbs[1]);
     document.body.style.backgroundColor = bg;
+    const appRoot = document.getElementById('root');
+    if (appRoot) appRoot.style.backgroundColor = bg;
 
-    // Replace theme-color node so Android Chrome WebAPK immediately re-tints the status bar / notch.
-    document.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.remove());
-    const meta = document.createElement('meta');
-    meta.setAttribute('name', 'theme-color');
+    // Mutate the persistent theme-color tag in place (removing/re-adding triggers a #f8f9fe flash in Chrome Android).
+    let meta = document.getElementById('cockpit-theme-color') as HTMLMetaElement | null;
+    if (!meta) {
+      meta = document.querySelector('meta[name="theme-color"]') as HTMLMetaElement | null;
+    }
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.id = 'cockpit-theme-color';
+      meta.setAttribute('name', 'theme-color');
+      document.head.appendChild(meta);
+    }
+    meta.content = bg;
     meta.setAttribute('content', bg);
-    document.head.appendChild(meta);
 
     let appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
     if (!appleMeta) {
