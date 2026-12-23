@@ -1,79 +1,88 @@
-# 🚀 Hermes Cockpit
-
 <div align="center">
 
-**A retro-tech, mobile-first PWA cockpit and client for [Nous Research Hermes Agent](https://github.com/NousResearch/hermes-agent).**
+<img src="icon-512.png" width="96" height="96" alt="Hermes Cockpit Logo" />
+
+# Hermes Cockpit
+
+**A clean smoked-glass, mobile-first PWA command center for [Nous Research Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Web / PWA / Android](https://img.shields.io/badge/Platform-Web%20%7C%20PWA%20%7C%20Android-0052ff.svg)](#installation)
+[![Platform: Web / PWA](https://img.shields.io/badge/Platform-Web%20%7C%20PWA%20%7C%20Android%20%7C%20iOS-2563eb.svg)](#manual-installation-nodejs)
 [![Runtime: Node.js 22+](https://img.shields.io/badge/Node.js-22+-green.svg)](https://nodejs.org/)
-[![Docker: Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg)](#-quick-start-with-docker)
+[![Docker: Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg)](#quick-start-with-docker)
 
 </div>
 
 ---
 
-## ⚡ What is Hermes Cockpit?
+## What is Hermes Cockpit?
 
-**Hermes Cockpit** is an open-source, mobile-first personal control center designed specifically for running and conversing with **Hermes Agent** from your smartphone or tablet. 
+**Hermes Cockpit** is an open-source, mobile-first web client and control center for running and conversing with **Hermes Agent** from your phone, tablet, or desktop.
 
-While the official Hermes Agent provides powerful CLI and desktop dashboard interfaces, **Hermes Cockpit** brings a dedicated, responsive, and standalone Progressive Web App (PWA) experience to your pocket — featuring real-time WebSocket token streaming, interactive reasoning accordions, profile isolation, and multi-turn message management.
+While Hermes Agent provides CLI and desktop dashboard interfaces, **Hermes Cockpit** gives you a focused, fullscreen Progressive Web App (PWA) with real-time WebSocket token streaming, collapsible reasoning cards, profile isolation, multi-provider quota telemetry, and a calm smoked-glass interface.
 
 ```text
  ┌────────────────────────────────────────────────────────┐
- │                   HERMES COCKPIT                       │
- │  ● ONLINE       👤 hermes-cockpit ⌄      ✨ MODEL ⌄    │
+ │  HERMES COCKPIT                              [◉]  [◐]  │  ← header synced to status bar
  ├────────────────────────────────────────────────────────┤
- │ [User] Debug the WebSocket reconnect logic            │
- │                                                        │
- │ [Hermes Agent]                                         │
  │  ┌──────────────────────────────────────────────────┐  │
- │  │ 🧠 Thought process · 4 steps                   ⌄ │  │
+ │  │ [≡]  Active session title          [🔍]    [+]   │  │  ← floating glass capsule
+ │  └──────────────────────────────────────────────────┘  │
+ │                                                        │
+ │  [User] Debug the WebSocket reconnect logic            │
+ │                                                        │
+ │  [Hermes Agent]                                        │
+ │  ┌──────────────────────────────────────────────────┐  │
+ │  │ • Thought process · 4 steps                    ⌄ │  │
  │  └──────────────────────────────────────────────────┘  │
  │  Analyzing the backoff loop and session state...       │
  │                                                        │
- ├────────────────────────────────────────────────────────┤
- │ [ / commands ]  [ 📎 ] [ Type a message... ]    [ ➤ ]  │
+ │  ┌──────────────────────────────────────────────────┐  │
+ │  │ [Model · Effort ⌄]                    32k / 1M   │  │
+ │  │ [📎]  Message Hermes...              [🎤]  [➤]   │  │  ← single glass composer dock
+ │  └──────────────────────────────────────────────────┘  │
  └────────────────────────────────────────────────────────┘
 ```
 
+> On **mobile** (`< 960px`), the floating bottom tab bar has been removed for a cleaner chat view — **Chat, Log, Pulse, and Settings** live in the sticky bottom navigation of the slide-out side drawer (`≡`).  
+> On **desktop** (`>= 960px`), a collapsible left sidebar (`Ctrl+B` / `Cmd+B`) houses navigation, profile switching, search (`Ctrl+K` / `Cmd+K`), and session history.
+
 ---
 
-## 📱 Screenshots
+## Features
+
+- **Clean Smoked-Glass Design & 8 Theme Presets**: Calm obsidian/graphite dark mode and soft neutral light mode with WCAG AA contrast across all 16 combinations: *Hermes*, *Lime*, *Blush*, *Lagoon*, *Neon*, *Ember*, *Horizon*, and *Ultraviolet*.
+- **Fullscreen PWA Experience**: Installs as **Hermes Cockpit** (`display: "fullscreen"`) on Android and iOS with dynamic `theme-color` sync matched to the header/navbar, cutout-safe header & drawer alignment, and resume-safe status bar handling.
+- **Custom Original Brand Suite**: Original retro monochrome manga-ink **Pilot Headset + Dark Manga Shades** mascot inspired by Nous Girl on a seamless frosted slate-cobalt glass plate (`icon-512`, `icon-192`, `icon-maskable-*`, `apple-touch-icon`, multi-size `favicon.ico`, and `web/logo.svg`).
+- **Streamlined Mobile Drawer Navigation**: Clean chat-first mobile viewport with **Chat**, **Log**, **Pulse**, and **Settings** tucked neatly inside the side drawer (accessible from `≡` on every top-level screen).
+- **Smooth GPU-Composited Motion**: Unified enter/exit modal, bottom sheet, and drawer transitions (`SmoothModal`) with global `Escape` stack and swipe-lock, sliding pill indicators (`SlidingThumb`) on **Reasoning effort** and segmented controls, smooth toggle switches, and GPU streaming bubble entrances. Respects `prefers-reduced-motion`.
+- **Real-Time WebSocket Streaming & Reasoning**: Instant token streaming, optimistic reconnects, FIFO queued prompt controls (`Send now` / `Cancel`), and collapsible thought process accordions.
+- **Dedicated Profile Isolation & Ops**: Auto-scopes mobile sessions to a dedicated Hermes profile (e.g. `hermes-cockpit`), plus built-in screens for **Logs**, **Pulse**, **Skills**, **MCP**, **Cron**, and **Artifacts**.
+- **Turn-Based Windowing & State Engine**: Dedicated `src/turnState.ts` state machine (covered by unit tests) preventing stale leases, out-of-order terminal events, and tool-log crowding.
+- **Hardened Zero-Dependency Proxy (`server.mjs`)**: Serves pre-compressed static assets (Brotli/Gzip), proxies REST & WebSocket (`/api/ws`), auto-scopes profiles, provides optional 9Router quota telemetry, and enforces security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`), strict `DIST_DIR` path checks, malformed-URI/null-byte `400` guards, auth-gated rate-limited `/__crash` with log rotation, and bounded TTS cache pruning.
+- **Audio Cues & Multi-Modal Attachments**: Optional voice alerts for thinking/streaming/ready plus quick file and image attachments.
+
+---
+
+## Screenshots
+
+> *Note: The screenshots below are from an earlier flat-UI revision (prior to the smoked-glass redesign, drawer navigation, and updated logo).*
 
 <div align="center">
 
-### 💬 Chat Interface (Live Reasoning & Thought Stream)
-
-| Dark Mode | Light Mode |
+| Chat (Dark) | Chat (Light) |
 | :---: | :---: |
-| <img src="docs/screenshots/chat-dark.png" width="340" alt="Hermes Cockpit Chat Interface - Dark Mode" /> | <img src="docs/screenshots/chat-light.png" width="340" alt="Hermes Cockpit Chat Interface - Light Mode" /> |
+| <img src="docs/screenshots/chat-dark.png" width="320" alt="Hermes Cockpit Chat Interface - Dark Mode" /> | <img src="docs/screenshots/chat-light.png" width="320" alt="Hermes Cockpit Chat Interface - Light Mode" /> |
 
-### ⚙️ System Telemetry & Quota Tracker
-
-| Dark Mode | Light Mode |
+| Settings (Dark) | Settings (Light) |
 | :---: | :---: |
-| <img src="docs/screenshots/settings-dark.png" width="340" alt="Hermes Cockpit Settings - Dark Mode" /> | <img src="docs/screenshots/settings-light.png" width="340" alt="Hermes Cockpit Settings - Light Mode" /> |
+| <img src="docs/screenshots/settings-dark.png" width="320" alt="Hermes Cockpit Settings - Dark Mode" /> | <img src="docs/screenshots/settings-light.png" width="320" alt="Hermes Cockpit Settings - Light Mode" /> |
 
 </div>
 
 ---
 
-## ✨ Features
-
-- **📱 True Mobile-First PWA & WebAPK**: Install directly to your home screen on Android and iOS. Operates in standalone full-screen window mode without browser address bars.
-- **⚡ Real-Time WebSocket Streaming**: Instant token-by-token streaming with optimistic reconnects and seamless tab-switching backoff.
-- **🧠 Collapsible Thought Process Accordion**: Live streaming reasoning that folds cleanly into permanent `🧠 Thought process · X steps ⌄` cards stored in session history.
-- **🔒 Dedicated Profile Isolation**: Works out-of-the-box with dedicated Hermes profiles (e.g. `hermes-cockpit`), keeping your mobile chat database completely isolated from cron jobs, CLI terminal sessions, and Telegram/WhatsApp bots.
-- **🪟 Turn-Based Windowing & Strict ID Ordering**: Guarantees prompts and assistant responses are chronologically ordered by database row IDs, preventing tool logs from consuming chat history.
-- **🎨 Retro-Tech / Cyberpunk Aesthetic**: Engineered with official Nous Research typography (*Rules Expanded*, *Collapse*, *Mondwest*), obsidian dark glow palette, and responsive viewport zoom scaling.
-- **📊 Built-in Zero-Dependency Proxy**: High-performance reverse proxy (`server.mjs`) featuring on-the-fly Brotli/Gzip compression, automatic profile scoping, and optional multi-provider quota telemetry.
-- **🔊 Audio Cues & Announces**: Cyberpunk audio feedback on completion, attention requests, and background task handoffs.
-- **📎 Multi-Modal Attachments**: Fast file uploads and media inspection directly from mobile devices.
-
----
-
-## 🏗️ Architecture
+## Architecture
 
 ```text
  [ Smartphone / Tablet / Desktop ]  (PWA / Browser)
@@ -82,58 +91,50 @@ While the official Hermes Agent provides powerful CLI and desktop dashboard inte
  ┌──────────────────────────────────────────────────────────────┐
  │  HERMES COCKPIT SERVER (Port 8088)                           │
  │  • node server.mjs (Zero external production dependencies)   │
- │  • Serves Pre-compressed PWA Static Assets (Brotli / Gzip)   │
+ │  • Serves pre-compressed PWA static assets (Brotli / Gzip)   │
  │  • Proxies REST API & upgrades WebSocket (/api/ws)           │
  │  • Auto-injects target profile (?profile=hermes-cockpit)     │
+ │  • Security guards + optional 9Router telemetry & TTS cache  │
  └───────────────┬──────────────────────────────────────────────┘
                  │ (Internal HTTP & WS)
                  ▼
  ┌──────────────────────────────────────────────────────────────┐
  │  HERMES AGENT BACKEND (Port 9119)                            │
  │  • hermes dashboard --host 127.0.0.1 --port 9119             │
- │  • Isolated Profile Database (~/.hermes/profiles/.../state.db)│
+ │  • Isolated profile database (~/.hermes/profiles/.../state.db)│
  │  • Multi-turn execution, skills, memory, and tools           │
  └──────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 🚀 Quick Start with Docker
-
-The fastest way to deploy Hermes Cockpit alongside your Hermes Agent:
+## Quick Start with Docker
 
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Marcel-mux/hermes-cockpit.git
 cd hermes-cockpit
-
-# 2. Launch with Docker Compose
 docker compose up -d
 ```
 
-Access Cockpit in your browser at `http://<your-server-ip>:8088`.
+Open `http://<your-server-ip>:8088` in your browser.
 
 ---
 
-## 🛠️ Manual Installation (Node.js)
+## Manual Installation (Node.js)
 
 ### Prerequisites
 
 - **Node.js** >= 22.0.0 (uses native `node:sqlite`)
-- An active **Hermes Agent** installation running the gateway dashboard.
+- An active **Hermes Agent** installation running the dashboard backend.
 
 ### Steps
 
 ```bash
-# 1. Clone the repository
 git clone https://github.com/Marcel-mux/hermes-cockpit.git
 cd hermes-cockpit
 
-# 2. Install dependencies & build static assets
 npm install
 npm run build:web
-
-# 3. Start Cockpit
 npm start
 ```
 
@@ -163,6 +164,7 @@ WantedBy=multi-user.target
 ```
 
 Enable and start the service:
+
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now hermes-cockpit.service
@@ -170,7 +172,7 @@ sudo systemctl enable --now hermes-cockpit.service
 
 ---
 
-## ⚙️ Configuration & Environment Variables
+## Configuration & Environment Variables
 
 Copy `.env.example` to `.env` or pass variables via Docker / systemd:
 
@@ -182,57 +184,55 @@ Copy `.env.example` to `.env` or pass variables via Docker / systemd:
 | `HERMES_PORT` | `9119` | Port where Hermes Agent dashboard is listening |
 | `HERMES_PROFILE` | `hermes-cockpit` | Default profile name used for mobile chat isolation |
 | `HERMES_HOME` | `~/.hermes` | Path to Hermes home directory (for SQLite state inspection) |
-| `NINEROUTER_HOME` | `~/.9router` | *(Optional)* Path to 9Router directory for live quota metrics |
+| `NINEROUTER_HOME` | `~/.9router` | *(Optional)* Path to 9Router directory for quota telemetry |
+| `NINEROUTER_URL` | `http://127.0.0.1:20128` | *(Optional)* Base URL for 9Router usage API |
 
 ---
 
-## 🔒 Recommended: Secure Access via Tailscale
+## Secure Access via Tailscale
 
-To access Hermes Cockpit securely from your phone anywhere in the world without exposing public ports:
-
-1. Install and join [Tailscale](https://tailscale.com/) on your host machine and mobile device.
-2. Enable HTTPS via Tailscale Serve:
+1. Install and sign in to [Tailscale](https://tailscale.com/) on both host and phone.
+2. Expose port `8088` privately over HTTPS:
    ```bash
    sudo tailscale serve --bg 8088
    ```
-3. Open `https://<your-node-name>.<your-tailnet>.ts.net` in your mobile browser.
-4. Tap **"Add to Home Screen"** or **"Install App"** to install the native full-screen PWA!
+3. Open `https://<your-node-name>.<your-tailnet>.ts.net` on your phone.
+4. Tap **Add to Home Screen** / **Install App** to install **Hermes Cockpit** in fullscreen mode.
 
 ---
 
-## 💡 Setting Up an Isolated Profile in Hermes
-
-To ensure your mobile chat history stays separate from your terminal or messaging bot channels:
+## Isolated Profile Setup in Hermes
 
 ```bash
-# Create a dedicated mobile profile cloned from your default config
 hermes profile create hermes-cockpit --clone --description "Dedicated Mobile Cockpit"
 ```
 
-Hermes Cockpit will automatically direct all mobile sessions to this profile.
+Hermes Cockpit automatically scopes mobile sessions to this profile.
 
 ---
 
-## 🤝 Contributing
-
-Contributions, bug reports, and pull requests are welcome!
+## Development & Verification
 
 ```bash
-# Run type check
+# TypeScript type check
 npm run typecheck
 
-# Rebuild web bundle
+# Turn-state unit tests (18 tests)
+npm run test:turn
+
+# Build production web bundle + copy PWA shell & icons to dist/
 npm run build:web
+
+# Syntax check server and finalize script
+node --check server.mjs && node --check scripts/finalize-web.mjs
 ```
 
 ---
 
-## 📄 License
+## License
 
 Licensed under the [MIT License](LICENSE).
 
----
-
 <div align="center">
-<sub>Crafted with passion for the Hermes Agent ecosystem.</sub>
+<sub>Built for the Hermes Agent ecosystem.</sub>
 </div>
