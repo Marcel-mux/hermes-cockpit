@@ -420,6 +420,8 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
   const primaryTint = hexToRgba(c.primary, isDark ? 0.14 : 0.09);
   const primaryTintSoft = hexToRgba(c.primary, isDark ? 0.10 : 0.07);
   const primaryBorder = hexToRgba(c.primary, isDark ? 0.30 : 0.22);
+  // Keep #3b82f6 for text/icons (5.29:1 on #0b0d11) while solid white-ink buttons use #2563eb (5.17:1 AA).
+  const primaryBtnBg = isDark && c.primary.toLowerCase() === '#3b82f6' ? '#2563eb' : c.primary;
 
   // Smoked glass reserved for floating chrome ONLY (dock, composer, modals, bars)
   const chromeGlassWeb = Platform.OS === 'web'
@@ -487,7 +489,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     input: { backgroundColor: c.inputBg, borderWidth: 1, borderColor: c.stroke, borderRadius: radius.md, paddingHorizontal: 12, paddingVertical: 10, color: c.text, fontSize: 13.5, minHeight: 40 },
     row: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
     rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 12 },
-    button: { backgroundColor: c.primary, paddingHorizontal: 14, paddingVertical: 9.5, borderRadius: radius.md, flexDirection: 'row', alignItems: 'center', gap: 6, justifyContent: 'center' },
+    button: { backgroundColor: primaryBtnBg, paddingHorizontal: 14, paddingVertical: 9.5, borderRadius: radius.md, flexDirection: 'row', alignItems: 'center', gap: 6, justifyContent: 'center' },
     buttonSecondary: { backgroundColor: tonalFill, borderWidth: 1, borderColor: c.stroke },
     buttonText: { color: c.primaryInk, fontSize: 12, fontWeight: '600' },
     buttonSecondaryText: { color: c.text },
@@ -525,7 +527,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     tabIconPillActive: { backgroundColor: 'transparent' },
     tabText: { color: c.muted, fontSize: 10, fontWeight: '500' },
     toggle: { width: 40, height: 22, borderRadius: 999, backgroundColor: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.14)', padding: 2, justifyContent: 'center' },
-    toggleOn: { backgroundColor: c.primary },
+    toggleOn: { backgroundColor: primaryBtnBg },
     knob: { width: 18, height: 18, borderRadius: 99, backgroundColor: '#ffffff' },
     knobOn: { transform: [{ translateX: 18 }] },
     loading: { borderWidth: 1, borderColor: c.stroke, backgroundColor: c.card, borderRadius: radius.lg, padding: 22, gap: 10, alignItems: 'center', justifyContent: 'center', ...cardSurfaceWeb },
@@ -714,8 +716,8 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
       borderRadius: radius.sm,
     },
     searchNavBtn: {
-      width: 24,
-      height: 24,
+      width: 28,
+      height: 28,
       alignItems: 'center',
       justifyContent: 'center',
       borderRadius: 6,
@@ -754,7 +756,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     composerInputFocused: {
       borderColor: 'transparent',
     },
-    send: { backgroundColor: c.primary, borderRadius: 99, width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
+    send: { backgroundColor: primaryBtnBg, borderRadius: 99, width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
     jumpLatestPill: {
       position: 'absolute',
       bottom: 14,
@@ -800,7 +802,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     drawer: { position: 'absolute', left: 0, top: 0, bottom: 0, width: '84%', maxWidth: 330, backgroundColor: c.drawerBg, borderRightWidth: 1, borderColor: c.stroke, paddingTop: 18, paddingHorizontal: 14, gap: 12, ...sheetWeb, ...chromeGlassWeb },
     drawerItem: { flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 9.5, backgroundColor: 'transparent' },
     drawerItemSelected: { backgroundColor: tonalHover },
-    drawerRenameBtn: { width: 28, height: 28, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent' },
+    drawerRenameBtn: { width: 32, height: 32, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent' },
     drawerFilterRow: { flexDirection: 'row', gap: 3, padding: 3, borderRadius: radius.md, backgroundColor: tonalFill },
     drawerFilterPill: { flex: 1, borderRadius: radius.sm, paddingVertical: 7, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent' },
     drawerFilterPillActive: { backgroundColor: isDark ? 'rgba(255,255,255,0.10)' : '#ffffff', ...(Platform.OS === 'web' ? { boxShadow: isDark ? 'none' : '0 1px 2px rgba(15,23,42,0.08)' } as any : {}) },

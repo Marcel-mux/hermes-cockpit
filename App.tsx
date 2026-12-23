@@ -920,7 +920,7 @@ export default function App() {
         const res: any = await rpc.slashExec(sid, `/model ${modelId}`);
         const out = safeText(res && (res.output || res.notice));
         if (!/Model switched/i.test(out)) {
-          throw new Error(out || 'Gagal mengganti model sesi ini.');
+          throw new Error(out || 'Failed to switch session model.');
         }
       } else {
         await rest.setModel(providerSlug, modelId);
@@ -1011,7 +1011,7 @@ export default function App() {
     // Only surface error status if in foreground and repeatedly failing, never alarm user on simple tab sleep
     if (!isBackground && attempt >= 3) {
       setStatus('error');
-      setError(`WebSocket terputus${reason ? ` (${reason})` : ''} · mencoba menyambung ulang…`);
+      setError(`WebSocket disconnected${reason ? ` (${reason})` : ''} · reconnecting…`);
     }
     reconnectTimerRef.current = setTimeout(() => {
       reconnectTimerRef.current = null;
@@ -1812,6 +1812,7 @@ function Header({
       <View style={[styles.headerRightRow, showCenterNav && { flex: 1, justifyContent: 'flex-end' }]}>
         <Pressable
           onPress={openThemePicker}
+          hitSlop={6}
           style={({ pressed, hovered }: any) => [
             styles.themePresetBtn,
             hovered && styles.iconButtonHover,
@@ -1824,6 +1825,7 @@ function Header({
         </Pressable>
         <Pressable
           onPress={toggleTheme}
+          hitSlop={6}
           style={({ pressed, hovered }: any) => [
             styles.themeToggleBtn,
             hovered && styles.iconButtonHover,
@@ -2228,7 +2230,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       await rpc.steerQueued(sid, queuedAdmission.admission_id);
       setQueuedAdmission(null);
     } catch (e: any) {
-      setErr(e?.message || 'Gagal mengirim ke turn berjalan');
+      setErr(e?.message || 'Failed to steer queued message');
     }
   };
 
@@ -2239,7 +2241,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       await rpc.cancelQueued(sid, queuedAdmission.admission_id);
       setQueuedAdmission(null);
     } catch (e: any) {
-      setErr(e?.message || 'Gagal membatalkan antrean');
+      setErr(e?.message || 'Failed to cancel queued message');
     }
   };
 
@@ -2273,7 +2275,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       setClarifyAnswerText('');
       setClarifySelectedChoices([]);
     } catch (e: any) {
-      Alert.alert('Clarify Error', e?.message || 'Gagal merespon klarifikasi');
+      Alert.alert('Clarify Error', e?.message || 'Failed to send response');
     } finally {
       setRespondingControl(false);
     }
@@ -2358,7 +2360,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     if (!SpeechRec) {
       setInfoModal({
         title: 'Voice-to-Text',
-        body: 'Web Speech API tidak didukung di browser ini. Pastikan menggunakan Chrome / Android WebView.'
+        body: 'Web Speech API is not supported in this browser. Try Chrome or Android WebView.'
       });
       return;
     }
@@ -2457,7 +2459,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       stopListening();
       setInfoModal({
         title: 'Voice-to-Text Error',
-        body: err?.message || 'Gagal memulai speech recognition.'
+        body: err?.message || 'Failed to start speech recognition.'
       });
     }
   }, [stopListening]);
@@ -3742,7 +3744,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       setInfoModal({ title: name, body: 'Not connected to Hermes.' });
       return;
     }
-    setInfoModal({ title: name, body: 'Menjalankan…' });
+    setInfoModal({ title: name, body: 'Running…' });
     // slash.exec butuh session id RUNTIME dari gateway (bukan id sesi tersimpan);
     // kalau salah dia balas {"code":4001,"message":"session not found"}. Id ini
     // kosong setelah buka app / habis reconnect, jadi disiapkan di sini kalau perlu.
@@ -3779,7 +3781,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         setInfoModal({ title: name, body: notice || 'No output.' });
         return;
       }
-      const out = safeText(reply && (reply.output || reply.notice)) || `/${name.replace(/^\//, '')}: tidak ada output.`;
+      const out = safeText(reply && (reply.output || reply.notice)) || `/${name.replace(/^\//, '')}: no output.`;
       setInfoModal({ title: name, body: out });
     } catch (e: any) {
       const msg = String(e && e.message ? e.message : e);
@@ -3914,7 +3916,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       return;
     }
     if (busy && attachments.length) {
-      setErr('Lampiran belum bisa diantre — kirim setelah turn ini selesai.');
+      setErr('Attachments cannot be queued yet — send after this turn finishes.');
       return;
     }
     let storedSid = activeSession;
@@ -4300,6 +4302,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       {!showDesktopSidebar ? (
         <Pressable
           onPress={openDrawer}
+          hitSlop={6}
           style={({ pressed, hovered }: any) => [
             styles.iconButton,
             hovered && styles.iconButtonHover,
@@ -4324,14 +4327,14 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             <>
               <View style={[styles.statusIndicatorDot, { backgroundColor: isDark ? '#ef4444' : '#dc2626' }]} />
               <Text style={[styles.statusIndicatorText, { color: isDark ? '#f87171' : '#dc2626' }]} numberOfLines={1}>
-                DISCONNECTED
+                Disconnected
               </Text>
             </>
           ) : (status === 'testing' && !rest) ? (
             <>
               <View style={[styles.statusIndicatorDot, { backgroundColor: isDark ? '#f59e0b' : '#d97706' }]} />
               <Text style={[styles.statusIndicatorText, { color: isDark ? '#fbbf24' : '#d97706' }]} numberOfLines={1}>
-                CONNECTING…
+                Connecting…
               </Text>
             </>
           ) : allClear ? (
@@ -4368,6 +4371,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
         <Pressable
           onPress={() => setSearchOpen(prev => !prev)}
+          hitSlop={6}
           style={({ pressed, hovered }: any) => [
             styles.iconButton,
             searchOpen && { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)' },
@@ -4381,6 +4385,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         <Pressable
           onPress={newSession}
           disabled={!connected}
+          hitSlop={6}
           style={({ pressed, hovered }: any) => [
             styles.iconButton,
             hovered && connected && styles.iconButtonHover,
@@ -4491,7 +4496,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           flex: 1, fontSize: 11, fontWeight: '600',
           color: !online ? (isDark ? '#f87171' : '#dc2626') : (isDark ? '#fbbf24' : '#d97706'),
         }}>
-          {!online ? 'Koneksi internet terputus' : 'Koneksi ke server terputus · menyambung ulang…'}
+          {!online ? 'No internet connection' : 'Server disconnected · reconnecting…'}
         </Text>
         {online ? (
           <Pressable
@@ -4499,7 +4504,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             hitSlop={8}
             style={({ pressed }: any) => [{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: isDark ? '#fbbf24' : '#d97706' }, pressed && { opacity: 0.65 }]}
           >
-            <Text style={{ fontSize: 10, fontWeight: '700', color: isDark ? '#fbbf24' : '#d97706' }}>Sambung ulang</Text>
+            <Text style={{ fontSize: 10, fontWeight: '700', color: isDark ? '#fbbf24' : '#d97706' }}>Reconnect</Text>
           </Pressable>
         ) : null}
       </View>
@@ -4553,7 +4558,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             {isThinking && !isResponding ? (
               <ThinkingProcessCard
                 seconds={thinkingSeconds}
-                label={turn.remote ? 'Dikerjakan di perangkat lain…' : (liveActivity.active ? liveActivity.label : undefined)}
+                label={turn.remote ? 'Running on another device…' : (liveActivity.active ? liveActivity.label : undefined)}
                 reasoningText={streamingReasoning}
               />
             ) : null}
@@ -4587,7 +4592,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       ]}>
         <Ionicons name="time-outline" size={14} color={colors.warn} />
         <Text numberOfLines={1} style={{ flex: 1, fontSize: 11.5, color: colors.text }}>
-          Antre: {queuedAdmission.text.slice(0, 70)}
+          Queued: {queuedAdmission.text.slice(0, 70)}
         </Text>
         <Pressable onPress={() => void steerQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, backgroundColor: colors.primary }, pressed && { opacity: 0.75 }]}>
           <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.primaryInk }}>Kirim sekarang</Text>
@@ -4800,7 +4805,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           </Text>
         </View>
         <Text style={{ fontSize: 13.5, color: colors.text, fontWeight: '600', marginBottom: 8 }}>
-          {activeClarify.payload?.question || 'Hermes butuh keputusan/masukan Anda:'}
+          {activeClarify.payload?.question || 'Hermes needs your input:'}
         </Text>
         {Array.isArray(activeClarify.payload?.choices) && activeClarify.payload.choices.length > 0 ? (
           <View style={{ gap: 6, marginBottom: 8 }}>
@@ -4966,6 +4971,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         <Pressable
           onPress={pickFiles}
           disabled={busy || !connected}
+          hitSlop={6}
           style={({ pressed, hovered }: any) => [
             styles.attachBtn,
             (!connected || busy) && { opacity: 0.45 },
@@ -5025,6 +5031,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         </Pressable>
         <Pressable
           onPress={() => void submit()}
+          hitSlop={6}
           // Boleh kirim saat busy: gateway memasukkan pesan ke FIFO (status 'queued').
           disabled={!connected || (!prompt.trim() && !attachments.length)}
           style={({ pressed }: any) => [
@@ -5049,6 +5056,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           <Text style={styles.sectionTitle}>Sessions</Text>
           <Pressable
             onPress={() => closeDrawer()}
+            hitSlop={8}
             style={({ pressed, hovered }: any) => [
               styles.iconButton,
               hovered && styles.iconButtonHover,
@@ -5084,7 +5092,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         </Animated.View>
         <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
           <Text style={styles.sectionTitle}>Delete chat?</Text>
-          <Text style={styles.muted}>“{deleteTarget?.title}” akan dihapus permanen dari Hermes. Tindakan ini nggak bisa dibatalkan.</Text>
+          <Text style={styles.muted}>“{deleteTarget?.title}” will be permanently deleted from Hermes. This cannot be undone.</Text>
           <View style={styles.row}>
             <Button text="Cancel" secondary onPress={() => setDeleteTarget(null)} />
             <Pressable
@@ -5093,7 +5101,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               style={({ pressed }: any) => [styles.deleteDangerBtn, deleting && { opacity: 0.5 }, pressed && { opacity: 0.72, transform: [{ scale: 0.97 }] }]}
             >
               <Ionicons name="trash-outline" size={16} color={colors.bad} />
-              <Text style={styles.deleteDangerText}>{deleting ? 'Menghapus…' : 'Delete'}</Text>
+              <Text style={styles.deleteDangerText}>{deleting ? 'Deleting…' : 'Delete'}</Text>
             </Pressable>
           </View>
         </View>
@@ -5499,13 +5507,14 @@ const MessageBubble = memo(function MessageBubble({
         {message.failed ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 }}>
             <Ionicons name="alert-circle" size={13} color={colors.bad} />
-            <Text style={{ fontSize: 10.5, fontWeight: '600', color: colors.bad, flex: 1 }}>Gagal terkirim</Text>
+            <Text style={{ fontSize: 10.5, fontWeight: '600', color: colors.bad, flex: 1 }}>Failed to send</Text>
             {onRetry ? (
               <Pressable
                 onPress={() => onRetry(message.text)}
+                hitSlop={6}
                 style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.bad }}
               >
-                <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.bad }}>Kirim ulang</Text>
+                <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.bad }}>Retry</Text>
               </Pressable>
             ) : null}
           </View>
@@ -6112,7 +6121,7 @@ function LogsScreen({ rest }: any) {
         <LoadingBlock label="Loading logs…" />
       ) : (
         <Card>
-          <Text style={styles.logText} selectable>{lines.join('') || 'Belum ada log.'}</Text>
+          <Text style={styles.logText} selectable>{lines.join('') || 'No logs yet.'}</Text>
         </Card>
       )}
     </ScrollView>
@@ -6191,13 +6200,13 @@ function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: (
         </View>
         <Input value={catalogSearch} onChangeText={(t: string)=>{ setCatalogSearch(t); setCatalogLimit(15); }} placeholder="Cari MCP (misal: notion, git, stripe)…" autoCapitalize="none" style={{ marginBottom: 10 }} />
         {visibleCatalog.length === 0 ? (
-          <Text style={styles.muted}>{catalogSearch ? 'Tidak ada MCP yang cocok dengan pencarian.' : 'Katalog kosong.'}</Text>
+          <Text style={styles.muted}>{catalogSearch ? 'No MCP servers match your search.' : 'Catalog is empty.'}</Text>
         ) : (
-          visibleCatalog.map(entry=><View key={entry.name} style={styles.compactListItem}><View style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(entry.name)}</Text><Text style={styles.listSub} numberOfLines={2}>{safeText(entry.description||entry.transport||'Entri katalog')}</Text>{Array.isArray(entry.env)&&entry.env.length?<Text style={styles.muted}>env: {entry.env.join(', ')}</Text>:null}</View><Button text="Install" secondary icon="download-outline" onPress={()=>void install(entry)}/></View></View>)
+          visibleCatalog.map(entry=><View key={entry.name} style={styles.compactListItem}><View style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(entry.name)}</Text><Text style={styles.listSub} numberOfLines={2}>{safeText(entry.description||entry.transport||'Catalog entry')}</Text>{Array.isArray(entry.env)&&entry.env.length?<Text style={styles.muted}>env: {entry.env.join(', ')}</Text>:null}</View><Button text="Install" secondary icon="download-outline" onPress={()=>void install(entry)}/></View></View>)
         )}
         {filteredCatalog.length > catalogLimit ? (
           <View style={{ marginTop: 8 }}>
-            <Button text={`Tampilkan lebih banyak (${filteredCatalog.length - catalogLimit} tersisa)`} secondary icon="chevron-down-outline" onPress={()=>setCatalogLimit(prev=>prev+20)}/>
+            <Button text={`Show more (${filteredCatalog.length - catalogLimit} left)`} secondary icon="chevron-down-outline" onPress={()=>setCatalogLimit(prev=>prev+20)}/>
           </View>
         ) : null}
       </Card>
@@ -6235,11 +6244,11 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
   useEffect(() => { load().catch(e => setErr(e.message)); }, [rest]);
   const create = async () => {
     try {
-      setErr(''); setNotice('Membuat cron baru…');
+      setErr(''); setNotice('Creating cron job…');
       await rest?.createCronJob({ name, schedule, prompt });
       setName('');
       setPrompt('');
-      setNotice(`Cron "${name}" berhasil dibuat.`);
+      setNotice(`Created cron "${name}".`);
       await load();
     } catch(e: any) { setErr(e.message); }
   };
@@ -6261,7 +6270,7 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
       return updated;
     });
     setBusyJob({ id: jid, action: 'pause' });
-    setNotice(targetPaused ? `"${jName}" dijeda (paused).` : `"${jName}" diaktifkan (active).`);
+    setNotice(targetPaused ? `"${jName}" paused.` : `"${jName}" enabled.`);
     setErr('');
 
     try {
@@ -6276,7 +6285,7 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
         setJobs(data);
       }
     } catch (e: any) {
-      setErr(`Gagal mengubah status cron: ${e.message}`);
+      setErr(`Failed to update cron status: ${e.message}`);
       void load();
     } finally {
       setBusyJob(prev => (prev?.id === jid ? null : prev));
@@ -6286,16 +6295,16 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     const jid = safeText(job.job_id || job.id);
     const jName = safeText(job.name || jid);
     setBusyJob({ id: jid, action: 'run' });
-    setNotice(`Menjalankan cron "${jName}"…`);
+    setNotice(`Running cron "${jName}"…`);
     setErr('');
     try {
       await rest?.triggerCronJob(jid);
-      setNotice(`Cron "${jName}" berhasil dipicu dan selesai dijalankan.`);
+      setNotice(`Cron "${jName}" triggered and finished.`);
     } catch (e: any) {
       if (e?.message?.includes('timeout')) {
-        setNotice(`Cron "${jName}" sedang berjalan di background (tugas membutuhkan waktu lama).`);
+        setNotice(`Cron "${jName}" is still running in the background.`);
       } else {
-        setErr(`Gagal menjalankan cron: ${e.message}`);
+        setErr(`Failed to run cron: ${e.message}`);
       }
     } finally {
       setBusyJob(prev => (prev?.id === jid ? null : prev));
@@ -6308,7 +6317,7 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     setConfirmDeleteId(null);
     setBusyJob({ id: jid, action: 'delete' });
     try {
-      setNotice(`Menghapus "${jName}"…`);
+      setNotice(`Deleting "${jName}"…`);
       setErr('');
       await rest?.deleteCronJob(jid);
       setJobs(prev => {
@@ -6316,10 +6325,10 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
         cachedCronJobs = updated;
         return updated;
       });
-      setNotice(`Cron "${jName}" berhasil dihapus.`);
+      setNotice(`Deleted cron "${jName}".`);
       await load();
     } catch (e: any) {
-      setErr(`Gagal menghapus cron: ${e.message}`);
+      setErr(`Failed to delete cron: ${e.message}`);
     } finally {
       setBusyJob(prev => (prev?.id === jid ? null : prev));
     }
@@ -6329,11 +6338,11 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     <Card>
       <View style={styles.rowBetween}>
         <Text style={styles.sectionTitle}>Cron Schedule</Text>
-        <Text style={styles.listSub}>{jobs.length} terdaftar</Text>
+        <Text style={styles.listSub}>{jobs.length} scheduled</Text>
       </View>
       {err ? <Text style={styles.error}>{err}</Text> : null}
-      {notice ? <Text style={notice.includes('Gagal') ? styles.error : styles.success}>{notice}</Text> : null}
-      <Label text="Name" /><Input value={name} onChangeText={setName} placeholder="Brief operator pagi" />
+      {notice ? <Text style={notice.includes('Failed') ? styles.error : styles.success}>{notice}</Text> : null}
+      <Label text="Name" /><Input value={name} onChangeText={setName} placeholder="Morning operator brief" />
       <Label text="Schedule" /><Input value={schedule} onChangeText={setSchedule} />
       <Label text="Prompt" /><Input value={prompt} onChangeText={setPrompt} placeholder="What should Hermes do?" multiline />
       <Button text="Create cron" icon="add-outline" onPress={create} />
@@ -6341,7 +6350,7 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     {loading && !jobs.length ? (
       <LoadingBlock label="Loading cron jobs…" />
     ) : jobs.length === 0 ? (
-      <Card><Text style={styles.muted}>Belum ada scheduled cron yang aktif.</Text></Card>
+      <Card><Text style={styles.muted}>No active cron jobs.</Text></Card>
     ) : (
       jobs.map((j, idx) => {
         const id = safeText(j.job_id || j.id);
@@ -6355,8 +6364,8 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
           <Text style={styles.muted}>{safeText(j.prompt).slice(0, 160)}</Text>
           {isConfirmingDelete ? (
             <View style={styles.row}>
-              <Button text="Yakin Hapus" icon="trash-outline" disabled={Boolean(jobBusy)} onPress={() => void confirmAndRemoveJob(j)} />
-              <Button text="Batal" secondary disabled={Boolean(jobBusy)} onPress={() => setConfirmDeleteId(null)} />
+              <Button text="Confirm delete" icon="trash-outline" disabled={Boolean(jobBusy)} onPress={() => void confirmAndRemoveJob(j)} />
+              <Button text="Cancel" secondary disabled={Boolean(jobBusy)} onPress={() => setConfirmDeleteId(null)} />
             </View>
           ) : (
             <View style={styles.row}>
