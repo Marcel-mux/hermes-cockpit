@@ -1,6 +1,6 @@
 {
   "name": "Hermes Cockpit",
-  "short_name": "Hermes",
+  "short_name": "Hermes Cockpit",
   "id": "/",
   "description": "Mobile Cockpit for Hermes Agent",
   "start_url": "/",
