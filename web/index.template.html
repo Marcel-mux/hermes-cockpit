@@ -225,12 +225,9 @@
           padding-top: max(52px, calc(env(safe-area-inset-top, 0px) + 8px)) !important;
         }
       }
-      #cockpit-bottom-tabbar {
-        bottom: max(10px, env(safe-area-inset-bottom, 10px)) !important;
-      }
       @media screen and (max-width: 959px) {
         #cockpit-composer-dock {
-          margin-bottom: calc(62px + max(10px, env(safe-area-inset-bottom, 10px))) !important;
+          margin-bottom: max(10px, env(safe-area-inset-bottom, 10px)) !important;
         }
       }
       #cockpit-desktop-sidebar {
@@ -328,19 +325,11 @@
         background-color: var(--cockpit-chrome, #12151c);
         font-family: 'Collapse', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       }
-      /* Automatically hide floating bottom tab bar and drop composer dock when mobile virtual keyboard is active */
-      body.keyboard-open #cockpit-bottom-tabbar,
-      body.keyboard-open [data-cockpit-tabbar="true"] {
-        display: none !important;
-      }
+      /* Drop composer dock flush when mobile virtual keyboard is active */
       body.keyboard-open #cockpit-composer-dock {
         margin-bottom: max(8px, env(safe-area-inset-bottom, 8px)) !important;
       }
       @media screen and (max-height: 480px) and (orientation: portrait) {
-        #cockpit-bottom-tabbar,
-        [data-cockpit-tabbar="true"] {
-          display: none !important;
-        }
         #cockpit-composer-dock {
           margin-bottom: max(8px, env(safe-area-inset-bottom, 8px)) !important;
         }

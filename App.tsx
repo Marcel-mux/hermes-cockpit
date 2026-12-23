@@ -440,6 +440,7 @@ export default function App() {
   const [themePreset, setThemePresetState] = useState<ThemePresetId>('hermes');
   const [themePickerOpen, setThemePickerOpen] = useState(false);
   const [desktopSidebarHidden, setDesktopSidebarHidden] = useState(false);
+  const [mobileDrawerSignal, setMobileDrawerSignal] = useState(0);
   const { width: windowWidth } = useWindowDimensions();
   const isDesktop = windowWidth >= 960;
 
@@ -1294,6 +1295,8 @@ export default function App() {
               showSidebarToggle={isDesktop}
               sidebarHidden={desktopSidebarHidden}
               onToggleSidebar={toggleDesktopSidebar}
+              showMobileMenu={!isDesktop && tab !== 'chat'}
+              onOpenMobileMenu={() => setMobileDrawerSignal(n => n + 1)}
               showCenterNav={isDesktop && desktopSidebarHidden}
               onSelectTab={(next: Tab) => { setTab(next); setSettingsSubScreen('main'); }}
               onBack={
@@ -1342,6 +1345,7 @@ export default function App() {
                 showDesktopSidebar={isDesktop && tab !== 'home'}
                 desktopSidebarHidden={desktopSidebarHidden}
                 onEnsureDesktopSidebarVisible={ensureDesktopSidebarVisible}
+                openDrawerSignal={mobileDrawerSignal}
                 activeTab={tab}
                 onSelectTab={(next: Tab) => { setTab(next); setSettingsSubScreen('main'); }}
                 chatTabAnimStyle={tabAnimStyle}
@@ -1407,12 +1411,6 @@ export default function App() {
               </Animated.View>
             ) : null}
           </View>
-          {status === 'connected' && !isDesktop ? (
-            <TabBar
-              active={tab === 'logs' || tab === 'pulse' || tab === 'settings' ? tab : 'chat'}
-              setActive={(next) => { setTab(next); setSettingsSubScreen('main'); }}
-            />
-          ) : null}
 
           {/* Model Selection Bottom Sheet */}
           <Modal visible={modelModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'slide'} onRequestClose={() => setModelModalOpen(false)}>
@@ -1724,6 +1722,8 @@ function Header({
   showSidebarToggle,
   sidebarHidden,
   onToggleSidebar,
+  showMobileMenu,
+  onOpenMobileMenu,
   showCenterNav,
   onSelectTab,
 }: {
@@ -1739,6 +1739,8 @@ function Header({
   showSidebarToggle?: boolean;
   sidebarHidden?: boolean;
   onToggleSidebar?: () => void;
+  showMobileMenu?: boolean;
+  onOpenMobileMenu?: () => void;
   showCenterNav?: boolean;
   onSelectTab?: (t: Tab) => void;
 }) {
@@ -1767,6 +1769,20 @@ function Header({
               size={15}
               color={sidebarHidden ? colors.primary : colors.text}
             />
+          </Pressable>
+        ) : null}
+        {showMobileMenu && onOpenMobileMenu && !onBack ? (
+          <Pressable
+            onPress={onOpenMobileMenu}
+            hitSlop={6}
+            style={({ pressed, hovered }: any) => [
+              styles.headerBack,
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+            ]}
+            accessibilityLabel="Open menu"
+          >
+            <Ionicons name="menu-outline" size={21} color={colors.text} />
           </Pressable>
         ) : null}
         {onBack ? (
@@ -1841,31 +1857,6 @@ function Header({
       </View>
     </View>
   );
-}
-
-function TabBar({ active, setActive }: { active: 'chat' | 'logs' | 'pulse' | 'settings'; setActive: (t: 'chat' | 'logs' | 'pulse' | 'settings') => void }) {
-  const { colors, styles } = useTheme();
-  return <View style={styles.tabs} nativeID="cockpit-bottom-tabbar">
-    {tabs.map(t => {
-      const isActive = active === t.id;
-      return (
-        <Pressable
-          key={t.id}
-          onPress={() => setActive(t.id)}
-          style={({ pressed }: any) => [
-            styles.tab,
-            isActive && styles.tabActive,
-            pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
-          ]}
-        >
-          <View style={[styles.tabIconPill, isActive && styles.tabIconPillActive]}>
-            <Ionicons name={t.icon} size={18} color={isActive ? colors.primary : colors.muted} />
-          </View>
-          <Text style={[styles.tabText, isActive && { color: colors.text, fontWeight: '800' }]} numberOfLines={1}>{t.label}</Text>
-        </Pressable>
-      );
-    })}
-  </View>;
 }
 
 function ConnectScreen({ isDesktop, profiles, active, status, error, statusPayload, onSelect, onSave, onDelete }: any) {
@@ -2055,7 +2046,7 @@ function smartMergeTranscript(committed: string, incoming: string): string {
   return `${c} ${inc}`;
 }
 
-function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
+function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible, openDrawerSignal, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
   const { colors, styles, isDark } = useTheme();
   const sidebarSearchRef = useRef<any>(null);
 
@@ -3539,6 +3530,13 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     }).start();
     loadSessions(false, DRAWER_MIN_VISIBLE_SESSIONS, 'chats').catch(e => setErr(e.message));
   }, [loadSessions, drawerSlideAnim, syncRunningSessions]);
+
+  const lastDrawerSignalRef = useRef<number>(openDrawerSignal || 0);
+  useEffect(() => {
+    if (!openDrawerSignal || openDrawerSignal === lastDrawerSignalRef.current) return;
+    lastDrawerSignalRef.current = openDrawerSignal;
+    openDrawer();
+  }, [openDrawerSignal, openDrawer]);
 
   const closeDrawer = useCallback((afterClose?: () => void) => {
     Animated.timing(drawerSlideAnim, {
@@ -5070,6 +5068,31 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           </Pressable>
         </View>
         {renderSessionBrowser(true)}
+        <View style={styles.drawerNavFooter} nativeID="cockpit-drawer-nav">
+          <View style={styles.desktopNavRow}>
+            {tabs.map(t => {
+              const isActive = (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat') === t.id;
+              return (
+                <Pressable
+                  key={t.id}
+                  onPress={() => {
+                    onSelectTab?.(t.id);
+                    closeDrawer();
+                  }}
+                  style={({ pressed }: any) => [
+                    styles.desktopNavBtn,
+                    isActive && styles.desktopNavBtnActive,
+                    pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
+                  ]}
+                  accessibilityLabel={t.label}
+                >
+                  <Ionicons name={t.icon} size={15} color={isActive ? colors.primary : colors.muted} />
+                  <Text style={[styles.desktopNavText, isActive && styles.desktopNavTextActive]} numberOfLines={1}>{t.label}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
       </Animated.View>
     </Modal>
 
