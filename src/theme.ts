@@ -988,7 +988,8 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     modelOptionSelected: { backgroundColor: tonalHover, borderColor: c.stroke },
     modelOptionTitle: { fontSize: 13, fontWeight: '600', color: c.text },
     modelOptionSub: { fontSize: 11, color: c.muted, marginTop: 1.5 },
-    logoRow: { flexDirection: 'row', alignItems: 'center' },
+    logoRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    logoMark: { width: 22, height: 22, borderRadius: 6 },
     logoText: {
       fontFamily: Platform.select({ web: "'Rules Expanded', 'Collapse', sans-serif", default: 'sans-serif' }),
       fontSize: 12,
@@ -997,7 +998,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
       letterSpacing: 0.9,
       textTransform: 'uppercase',
     },
-    orbitalLogo: { width: 68, height: 68, borderRadius: 18 },
+    orbitalLogo: { width: 68, height: 68, borderRadius: 16 },
     headerLeftRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 },
     profilePill: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: tonalFill, paddingHorizontal: 9, paddingVertical: 5, borderRadius: radius.sm, maxWidth: 160 },
     profilePillText: { fontSize: 11.5, fontWeight: '600', color: c.text },
