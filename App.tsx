@@ -1,14 +1,14 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Animated, AppState, Easing, Image, Keyboard, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
+import { Ionicons, Octicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 
 import { HermesRestClient, HermesRpcClient, normalizeBaseUrl, prepareConnectionProfile } from './src/api/hermes';
-import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadThemePreset, saveThemePreset, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, TEXT_SCALE_EVENT } from './src/storage';
-import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, isValidThemePreset, radius, shadow } from './src/theme';
+import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadThemePreset, saveThemePreset, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, loadDesktopSidebarHidden, saveDesktopSidebarHidden, TEXT_SCALE_EVENT } from './src/storage';
+import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, getThemeLiquidOrbs, isValidThemePreset, radius, shadow } from './src/theme';
 import { MarkdownView } from './src/MarkdownView';
 
 const ThemeContext = React.createContext<{
@@ -61,6 +61,20 @@ const SLASH_LOCAL_ONLY = new Set([
 // Identitas stabil: dipakai sebagai default prop `extraToolParts` supaya memo() di
 // MessageBubble nggak batal gara-gara array kosong baru tiap render.
 const NO_TOOL_PARTS: NonTextPart[] = [];
+
+const TABULAR_NUMS_STYLE: any = Platform.OS === 'web'
+  ? { fontVariantNumeric: 'tabular-nums' }
+  : { fontVariant: ['tabular-nums'] };
+
+function webEnterAnim(name: string, durationMs = 200): any {
+  if (Platform.OS !== 'web') return undefined;
+  return {
+    animationName: name,
+    animationDuration: `${durationMs}ms`,
+    animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    animationFillMode: 'both',
+  };
+}
 
 type ComposerAttachmentItem = {
   id: string;
@@ -425,6 +439,7 @@ export default function App() {
   const [isDark, setIsDark] = useState(true);
   const [themePreset, setThemePresetState] = useState<ThemePresetId>('hermes');
   const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const [desktopSidebarHidden, setDesktopSidebarHidden] = useState(false);
   const { width: windowWidth } = useWindowDimensions();
   const isDesktop = windowWidth >= 960;
 
@@ -435,19 +450,45 @@ export default function App() {
     loadThemePreset().then(saved => {
       if (isValidThemePreset(saved)) setThemePresetState(saved);
     });
+    loadDesktopSidebarHidden().then(hidden => {
+      setDesktopSidebarHidden(hidden);
+    });
   }, []);
 
   const currentColors = useMemo(() => getThemeColors(themePreset, isDark), [themePreset, isDark]);
 
-  // Keep the browser/PWA chrome in step with the in-app theme & color preset.
+  // Keep browser/PWA status bar, notch area & Liquid Glass ambient wash in step with the active theme preset.
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof document === 'undefined') return;
     const bg = currentColors.bg;
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', bg);
-    document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+    const orbs = getThemeLiquidOrbs(themePreset, isDark);
+    const rootEl = document.documentElement;
+    rootEl.style.colorScheme = isDark ? 'dark' : 'light';
+    rootEl.style.backgroundColor = bg;
+    rootEl.dataset.cockpitMode = isDark ? 'dark' : 'light';
+    rootEl.dataset.cockpitPreset = themePreset;
+    rootEl.style.setProperty('--cockpit-bg', bg);
+    rootEl.style.setProperty('--cockpit-primary', currentColors.primary);
+    rootEl.style.setProperty('--cockpit-primary2', currentColors.primary2);
+    rootEl.style.setProperty('--cockpit-wash', orbs[0]);
+    rootEl.style.setProperty('--cockpit-wash-edge', orbs[1]);
     document.body.style.backgroundColor = bg;
-  }, [isDark, currentColors.bg]);
+
+    // Replace theme-color node so Android Chrome WebAPK immediately re-tints the status bar / notch.
+    document.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.remove());
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'theme-color');
+    meta.setAttribute('content', bg);
+    document.head.appendChild(meta);
+
+    let appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (!appleMeta) {
+      appleMeta = document.createElement('meta');
+      appleMeta.setAttribute('name', 'apple-mobile-web-app-status-bar-style');
+      document.head.appendChild(appleMeta);
+    }
+    appleMeta.setAttribute('content', 'black-translucent');
+  }, [isDark, themePreset, currentColors.bg, currentColors.primary, currentColors.primary2]);
 
   const toggleTheme = useCallback(() => {
     setIsDark(prev => {
@@ -468,7 +509,24 @@ export default function App() {
     setThemePickerOpen(true);
   }, []);
 
-  const currentStyles = useMemo(() => createStyles(currentColors, isDark), [currentColors, isDark]);
+  const toggleDesktopSidebar = useCallback(() => {
+    setDesktopSidebarHidden(prev => {
+      const next = !prev;
+      saveDesktopSidebarHidden(next).catch(() => undefined);
+      Haptics.selectionAsync().catch(() => undefined);
+      return next;
+    });
+  }, []);
+
+  const ensureDesktopSidebarVisible = useCallback(() => {
+    setDesktopSidebarHidden(prev => {
+      if (!prev) return prev;
+      saveDesktopSidebarHidden(false).catch(() => undefined);
+      return false;
+    });
+  }, []);
+
+  const currentStyles = useMemo(() => createStyles(currentColors, isDark, isDesktop), [currentColors, isDark, isDesktop]);
   const styles = currentStyles;
   const colors = currentColors;
 
@@ -476,6 +534,18 @@ export default function App() {
   const [profile, setProfile] = useState<ConnectionProfile | null>(null);
   const [tab, setTab] = useState<Tab>('chat');
   const [settingsSubScreen, setSettingsSubScreen] = useState<SettingsSubScreen>('main');
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !isDesktop || tab === 'home' || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'b' || e.key === '\\')) {
+        e.preventDefault();
+        toggleDesktopSidebar();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDesktop, tab, toggleDesktopSidebar]);
   const prevTabRef = useRef<{ tab: Tab; sub: SettingsSubScreen }>({ tab: 'chat', sub: 'main' });
   const [tabAnimState, setTabAnimState] = useState<{ tick: number; dir: 'left' | 'right' }>({ tick: 0, dir: 'right' });
   const tabOpacity = useRef(new Animated.Value(1)).current;
@@ -520,8 +590,7 @@ export default function App() {
         animationName: animName,
         animationDuration: '260ms',
         animationTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
-        animationFillMode: 'both',
-        willChange: 'transform, opacity',
+        animationFillMode: 'backwards',
       } as any;
     }
     return { opacity: tabOpacity, transform: [{ translateX: tabSlideX }] };
@@ -663,15 +732,31 @@ export default function App() {
   const [sessionModelInfo, setSessionModelInfo] = useState<any>(null);
   const [modelOptions, setModelOptions] = useState<any>(null);
   const [modelModalOpen, setModelModalOpen] = useState(false);
+  const [modelSearchQuery, setModelSearchQuery] = useState('');
 
   useEffect(() => {
     swipeStateRef.current = {
       tab,
       sub: settingsSubScreen,
       status,
-      modalOpen: Boolean(modelModalOpen || profileModalOpen || newProfileModalOpen),
+      modalOpen: Boolean(modelModalOpen || profileModalOpen || newProfileModalOpen || themePickerOpen),
     };
-  }, [tab, settingsSubScreen, status, modelModalOpen, profileModalOpen, newProfileModalOpen]);
+  }, [tab, settingsSubScreen, status, modelModalOpen, profileModalOpen, newProfileModalOpen, themePickerOpen]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    if (!modelModalOpen && !profileModalOpen && !newProfileModalOpen && !themePickerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModelModalOpen(false);
+        setProfileModalOpen(false);
+        setNewProfileModalOpen(false);
+        setThemePickerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modelModalOpen, profileModalOpen, newProfileModalOpen, themePickerOpen]);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<string>(REASONING_AUTO);
   const [streamingReasoning, setStreamingReasoning] = useState('');
@@ -739,6 +824,7 @@ export default function App() {
   }, [status, rest, loadModel, loadProfilesList]);
 
   const openModelPicker = async () => {
+    setModelSearchQuery('');
     setModelModalOpen(true);
     if (!rest) return;
     try {
@@ -963,6 +1049,7 @@ export default function App() {
   // Opens one socket for an already-authenticated profile (wsTicket or token).
   const openRpc = useCallback(async (runtimeProfile: ConnectionProfile, profName?: string) => {
     rpcRef.current?.close();
+    activeRuntimeSessionRef.current = '';
     setActiveRuntimeSession('');
     const activeProf = profName || currentProfileNameRef.current;
     const rpc = new HermesRpcClient(runtimeProfile, activeProf);
@@ -1120,8 +1207,14 @@ export default function App() {
   return (
     <ThemeContext.Provider value={{ colors: currentColors, styles: currentStyles, isDark, themePreset, toggleTheme, setThemePreset, openThemePicker }}>
       <SafeAreaProvider>
-        <SafeAreaView style={currentStyles.safe} edges={['top', 'bottom', 'left', 'right']}>
+        <SafeAreaView style={currentStyles.safe} edges={Platform.OS === 'web' ? [] : ['top', 'bottom', 'left', 'right']}>
           <LinearGradient colors={currentColors.bgGradient} style={StyleSheet.absoluteFill} />
+          {Platform.OS === 'web' ? (
+            <>
+              <View pointerEvents="none" nativeID="cockpit-liquid-backdrop" style={StyleSheet.absoluteFill} />
+              <View pointerEvents="none" nativeID="cockpit-liquid-grain" style={StyleSheet.absoluteFill} />
+            </>
+          ) : null}
           <View style={currentStyles.root}>
           {tab !== 'home' ? (
             <Header
@@ -1133,6 +1226,11 @@ export default function App() {
               reasoningEffort={reasoningEffort}
               onModelPress={openModelPicker}
               onStatusPress={() => { setTab('settings'); setSettingsSubScreen('main'); }}
+              showSidebarToggle={isDesktop}
+              sidebarHidden={desktopSidebarHidden}
+              onToggleSidebar={toggleDesktopSidebar}
+              showCenterNav={isDesktop && desktopSidebarHidden}
+              onSelectTab={(next: Tab) => { setTab(next); setSettingsSubScreen('main'); }}
               onBack={
                 tab === 'settings' && settingsSubScreen !== 'main' ? () => setSettingsSubScreen('main') :
                 tab === 'ops' && opsScreen !== 'hub' ? () => setOpsScreen('hub') :
@@ -1142,8 +1240,8 @@ export default function App() {
           ) : null}
           <View nativeID="cockpit-main-body" style={[styles.body, { overflow: 'hidden' }, isDesktop && tab !== 'home' && { flexDirection: 'row' }]}>
             {tab === 'home' && (
-              <View style={[{ flex: 1 }, isDesktop && { width: '100%', maxWidth: 520, alignSelf: 'center' }]}>
-                <ConnectScreen profiles={profiles} active={profile} status={status} error={error} statusPayload={statusPayload} onSelect={setProfile} onSave={async (p: ConnectionProfile) => { setProfile(p); setProfiles(await upsertProfile(p)); await connect(p); }} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />
+              <View style={{ flex: 1 }}>
+                <ConnectScreen isDesktop={isDesktop} profiles={profiles} active={profile} status={status} error={error} statusPayload={statusPayload} onSelect={setProfile} onSave={async (p: ConnectionProfile) => { setProfile(p); setProfiles(await upsertProfile(p)); await connect(p); }} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />
               </View>
             )}
 
@@ -1160,6 +1258,7 @@ export default function App() {
               <ChatScreen
                 rest={rest}
                 rpc={rpcRef.current}
+                getRpc={() => rpcRef.current}
                 events={events}
                 setEvents={setEvents}
                 currentProfileName={currentProfileName}
@@ -1168,6 +1267,8 @@ export default function App() {
                 onNavigate={(nextTab: Tab, nextOps?: OpsScreen) => { setTab(nextTab); if (nextOps) setOpsScreen(nextOps); }}
                 isDesktop={isDesktop}
                 showDesktopSidebar={isDesktop && tab !== 'home'}
+                desktopSidebarHidden={desktopSidebarHidden}
+                onEnsureDesktopSidebarVisible={ensureDesktopSidebarVisible}
                 activeTab={tab}
                 onSelectTab={(next: Tab) => { setTab(next); setSettingsSubScreen('main'); }}
                 chatTabAnimStyle={tabAnimStyle}
@@ -1196,8 +1297,8 @@ export default function App() {
             </View>
 
             {tab !== 'chat' && tab !== 'home' ? (
-              <Animated.View style={[{ flex: 1, minWidth: 0 }, isDesktop && { alignItems: 'center' }, tabAnimStyle]}>
-                <View style={[{ flex: 1, width: '100%' }, isDesktop && { maxWidth: 960 }]}>
+              <Animated.View style={[{ flex: 1, minWidth: 0 }, tabAnimStyle]}>
+                <View style={{ flex: 1, width: '100%' }}>
                   {tab === 'logs' && <LogsScreen rest={rest} />}
                   {tab === 'pulse' && (
                     <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} />
@@ -1241,22 +1342,37 @@ export default function App() {
           ) : null}
 
           {/* Model Selection Bottom Sheet */}
-          <Modal visible={modelModalOpen} transparent animationType="slide" onRequestClose={() => setModelModalOpen(false)}>
-            <Pressable style={styles.modelModalScrim} onPress={() => setModelModalOpen(false)} />
-            <View style={styles.modelBottomSheet}>
+          <Modal visible={modelModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'slide'} onRequestClose={() => setModelModalOpen(false)}>
+            <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
+              <Pressable style={StyleSheet.absoluteFill} onPress={() => setModelModalOpen(false)} />
+            </Animated.View>
+            <View style={[styles.modelBottomSheet, webEnterAnim('sheetSlideUp', 230)]}>
               <View style={styles.sheetDragHandle} />
               <View style={styles.rowBetween}>
-                <Text style={styles.sectionTitle}>Select AI Model</Text>
-                <Pressable onPress={() => setModelModalOpen(false)} style={styles.iconButton}>
-                  <Ionicons name="close-outline" size={22} color={colors.text} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.sectionTitle}>Select AI Model</Text>
+                  <Text style={styles.muted} numberOfLines={1}>
+                    Active: {sessionModelInfo?.model || modelInfo?.model || 'Loading…'}
+                    {(sessionModelInfo?.provider || modelInfo?.provider) ? ` (${sessionModelInfo?.provider || modelInfo?.provider})` : ''}
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() => setModelModalOpen(false)}
+                  style={({ pressed, hovered }: any) => [
+                    styles.iconButton,
+                    hovered && styles.iconButtonHover,
+                    pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+                  ]}
+                  accessibilityLabel="Close model picker"
+                >
+                  <Ionicons name="close-outline" size={20} color={colors.text} />
                 </Pressable>
               </View>
-              <Text style={styles.muted}>Active: {sessionModelInfo?.model || modelInfo?.model || 'Loading…'} ({sessionModelInfo?.provider || modelInfo?.provider || ''})</Text>
 
               {/* Reasoning Effort Section */}
               <View style={styles.reasoningSection}>
                 <View style={styles.rowBetween}>
-                  <Text style={styles.reasoningLabel}>TINGKAT REASONING</Text>
+                  <Text style={styles.reasoningLabel}>Reasoning effort</Text>
                   {updatingReasoning ? <ActivityIndicator size="small" color={colors.primary} /> : null}
                 </View>
                 <View style={styles.reasoningRow}>
@@ -1266,7 +1382,11 @@ export default function App() {
                       <Pressable
                         key={opt.value}
                         onPress={() => selectReasoning(opt.value)}
-                        style={[styles.reasoningPill, active && styles.reasoningPillActive]}
+                        style={({ pressed }: any) => [
+                          styles.reasoningPill,
+                          active && styles.reasoningPillActive,
+                          pressed && { opacity: 0.8, transform: [{ scale: 0.97 }] },
+                        ]}
                       >
                         <Text style={[styles.reasoningPillText, active && styles.reasoningPillTextActive]}>
                           {opt.label}
@@ -1280,143 +1400,235 @@ export default function App() {
                 ) : null}
               </View>
 
+              <View style={styles.sidebarSearchWrap}>
+                <Ionicons name="search-outline" size={14} color={colors.muted} />
+                <TextInput
+                  value={modelSearchQuery}
+                  onChangeText={setModelSearchQuery}
+                  placeholder="Filter models or providers…"
+                  placeholderTextColor={colors.faint}
+                  style={styles.chatSearchInput}
+                  autoCapitalize="none"
+                />
+                {modelSearchQuery ? (
+                  <Pressable onPress={() => setModelSearchQuery('')} hitSlop={8}>
+                    <Ionicons name="close-circle" size={15} color={colors.muted} />
+                  </Pressable>
+                ) : null}
+              </View>
+
               {switchingModel ? <LoadingBlock label="Mengganti model…" compact /> : (
-                <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 24 }}>
-                  {modelOptions?.providers?.filter((p: any) => p.models?.length).map((prov: any) => (
-                    <View key={prov.slug} style={styles.providerGroup}>
-                      <Text style={styles.providerHeader}>{prov.name}</Text>
-                      {prov.models.map((m: string) => {
-                        const isCur = m === (sessionModelInfo?.model || modelInfo?.model);
-                        return (
-                          <Pressable
-                            key={m}
-                            style={[styles.modelOptionItem, isCur && styles.modelOptionSelected]}
-                            onPress={() => selectModel(prov.slug, m)}
-                          >
-                            <View style={{ flex: 1 }}>
-                              <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>{m}</Text>
-                              <Text style={styles.modelOptionSub}>{prov.slug}</Text>
-                            </View>
-                            {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
-                          </Pressable>
+                <ScrollView contentContainerStyle={{ gap: 10, paddingBottom: 24 }} showsVerticalScrollIndicator={false}>
+                  {(() => {
+                    const q = modelSearchQuery.trim().toLowerCase();
+                    const providers = (modelOptions?.providers || [])
+                      .map((prov: any) => {
+                        const list = (prov.models || []).filter((m: string) =>
+                          !q || m.toLowerCase().includes(q) || String(prov.name || prov.slug || '').toLowerCase().includes(q)
                         );
-                      })}
-                    </View>
-                  ))}
+                        return { ...prov, models: list };
+                      })
+                      .filter((p: any) => p.models.length > 0);
+                    if (!providers.length && q) {
+                      return <Text style={styles.mutedCenter}>No models matching “{modelSearchQuery}”.</Text>;
+                    }
+                    return providers.map((prov: any) => (
+                      <View key={prov.slug} style={styles.providerGroup}>
+                        <Text style={styles.providerHeader}>{prov.name}</Text>
+                        {prov.models.map((m: string) => {
+                          const isCur = m === (sessionModelInfo?.model || modelInfo?.model);
+                          return (
+                            <Pressable
+                              key={m}
+                              style={({ pressed, hovered }: any) => [
+                                styles.modelOptionItem,
+                                isCur && styles.modelOptionSelected,
+                                hovered && !isCur && { borderColor: colors.strokeStrong },
+                                pressed && { opacity: 0.78, transform: [{ scale: 0.99 }] },
+                              ]}
+                              onPress={() => selectModel(prov.slug, m)}
+                            >
+                              <View style={{ flex: 1 }}>
+                                <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>{m}</Text>
+                                <Text style={styles.modelOptionSub}>{prov.slug}</Text>
+                              </View>
+                              {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    ));
+                  })()}
                 </ScrollView>
               )}
             </View>
           </Modal>
 
           {/* Profile Switcher Modal */}
-          <Modal visible={profileModalOpen} transparent animationType="fade" onRequestClose={() => setProfileModalOpen(false)}>
-            <Pressable style={styles.modelModalScrim} onPress={() => setProfileModalOpen(false)} />
-            <View style={[styles.modelModal, { maxHeight: 420 }]}>
-              <View style={styles.rowBetween}>
-                <Text style={styles.sectionTitle}>Switch Profile</Text>
-                <Pressable onPress={() => setProfileModalOpen(false)} style={styles.iconButton}>
-                  <Ionicons name="close-outline" size={24} color={colors.text} />
-                </Pressable>
+          <Modal visible={profileModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setProfileModalOpen(false)}>
+            <View style={styles.modalCenterWrap}>
+              <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
+                <Pressable style={StyleSheet.absoluteFill} onPress={() => setProfileModalOpen(false)} />
+              </Animated.View>
+              <View style={[styles.modelModal, { maxHeight: '76%' }, webEnterAnim('modalFadeIn', 200)]}>
+                <View style={styles.rowBetween}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.sectionTitle}>Switch Profile</Text>
+                    <Text style={styles.muted}>Pick the active profile for your working session.</Text>
+                  </View>
+                  <Pressable
+                    onPress={() => setProfileModalOpen(false)}
+                    style={({ pressed, hovered }: any) => [
+                      styles.iconButton,
+                      hovered && styles.iconButtonHover,
+                      pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+                    ]}
+                  >
+                    <Ionicons name="close-outline" size={20} color={colors.text} />
+                  </Pressable>
+                </View>
+                <ScrollView contentContainerStyle={{ gap: 6, paddingBottom: 6 }} showsVerticalScrollIndicator={false}>
+                  {availableProfiles.map((p: any) => {
+                    const isCur = p.name === currentProfileName;
+                    return (
+                      <Pressable
+                        key={p.name}
+                        style={({ pressed, hovered }: any) => [
+                          styles.modelOptionItem,
+                          isCur && styles.modelOptionSelected,
+                          hovered && !isCur && { borderColor: colors.strokeStrong },
+                          pressed && { opacity: 0.78, transform: [{ scale: 0.99 }] },
+                        ]}
+                        onPress={() => switchProfile(p.name)}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>{p.name}</Text>
+                          <Text style={styles.modelOptionSub}>{p.model || 'Model bawaan'} {p.is_default ? '· Primary' : ''}</Text>
+                        </View>
+                        {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+                <Button icon="add-outline" text="Create New Profile" secondary onPress={() => { setProfileModalOpen(false); setNewProfileModalOpen(true); }} />
               </View>
-              <Text style={styles.muted}>Pick the active profile for your working session.</Text>
-              <ScrollView contentContainerStyle={{ gap: 8, paddingBottom: 16 }}>
-                {availableProfiles.map((p: any) => {
-                  const isCur = p.name === currentProfileName;
-                  return (
-                    <Pressable
-                      key={p.name}
-                      style={[styles.modelOptionItem, isCur && styles.modelOptionSelected]}
-                      onPress={() => switchProfile(p.name)}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>👤 {p.name}</Text>
-                        <Text style={styles.modelOptionSub}>{p.model || 'Model bawaan'} {p.is_default ? '· Primary' : ''}</Text>
-                      </View>
-                      {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-              <Button icon="add-outline" text="Create New Profile" secondary onPress={() => { setProfileModalOpen(false); setNewProfileModalOpen(true); }} />
             </View>
           </Modal>
 
           {/* Theme Preset Picker Modal */}
-          <Modal visible={themePickerOpen} transparent animationType="fade" onRequestClose={() => setThemePickerOpen(false)}>
-            <Pressable style={styles.modelModalScrim} onPress={() => setThemePickerOpen(false)} />
-            <View style={[styles.modelModal, { maxHeight: '78%' }]}>
-              <View style={styles.rowBetween}>
-                <View>
-                  <Text style={styles.sectionTitle}>Theme &amp; Palette</Text>
-                  <Text style={styles.muted}>Folder Papers · 4-Stop Glassmorphism</Text>
+          <Modal visible={themePickerOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setThemePickerOpen(false)}>
+            <View style={styles.modalCenterWrap}>
+              <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
+                <Pressable style={StyleSheet.absoluteFill} onPress={() => setThemePickerOpen(false)} />
+              </Animated.View>
+              <View style={[styles.modelModal, { maxHeight: '80%' }, webEnterAnim('modalFadeIn', 200)]}>
+                <View style={styles.rowBetween}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.sectionTitle}>Theme &amp; palette</Text>
+                    <Text style={styles.muted}>Color palette &amp; appearance</Text>
+                  </View>
+                  <Pressable
+                    onPress={() => setThemePickerOpen(false)}
+                    style={({ pressed, hovered }: any) => [
+                      styles.iconButton,
+                      hovered && styles.iconButtonHover,
+                      pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+                    ]}
+                  >
+                    <Ionicons name="close-outline" size={20} color={colors.text} />
+                  </Pressable>
                 </View>
-                <Pressable onPress={() => setThemePickerOpen(false)} style={styles.iconButton}>
-                  <Ionicons name="close-outline" size={22} color={colors.text} />
-                </Pressable>
-              </View>
 
-              <View style={[styles.rowBetween, { paddingVertical: 6 }]}>
-                <Text style={styles.label}>Appearance</Text>
-                <View style={{ flexDirection: 'row', gap: 6 }}>
+                <View style={styles.drawerFilterRow}>
                   <Pressable
                     onPress={() => { if (!isDark) toggleTheme(); }}
-                    style={[styles.miniPill, isDark && styles.miniPillActive]}
+                    style={({ pressed }: any) => [
+                      styles.drawerFilterPill,
+                      isDark && styles.drawerFilterPillActive,
+                      pressed && { opacity: 0.8 },
+                    ]}
                   >
-                    <Text style={[styles.miniPillText, { color: isDark ? colors.primary : colors.muted }]}>Dark</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <Ionicons name="moon-outline" size={13} color={isDark ? colors.primary : colors.muted} />
+                      <Text style={[styles.drawerFilterText, { color: isDark ? colors.text : colors.muted }]}>Dark</Text>
+                    </View>
                   </Pressable>
                   <Pressable
                     onPress={() => { if (isDark) toggleTheme(); }}
-                    style={[styles.miniPill, !isDark && styles.miniPillActive]}
+                    style={({ pressed }: any) => [
+                      styles.drawerFilterPill,
+                      !isDark && styles.drawerFilterPillActive,
+                      pressed && { opacity: 0.8 },
+                    ]}
                   >
-                    <Text style={[styles.miniPillText, { color: !isDark ? colors.primary : colors.muted }]}>Light</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <Ionicons name="sunny-outline" size={13} color={!isDark ? colors.primary : colors.muted} />
+                      <Text style={[styles.drawerFilterText, { color: !isDark ? colors.text : colors.muted }]}>Light</Text>
+                    </View>
                   </Pressable>
                 </View>
-              </View>
 
-              <ScrollView style={{ maxHeight: 390 }} showsVerticalScrollIndicator={false}>
-                {THEME_PRESETS.map((preset) => {
-                  const selected = themePreset === preset.id;
-                  return (
-                    <Pressable
-                      key={preset.id}
-                      onPress={() => {
-                        setThemePreset(preset.id);
-                      }}
-                      style={[styles.themePresetRow, selected && styles.themePresetRowActive]}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <Text style={[styles.modelOptionTitle, selected && { color: colors.primary }]}>{preset.name}</Text>
-                          {selected ? <Ionicons name="checkmark-circle" size={16} color={colors.primary} /> : null}
+                <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
+                  {THEME_PRESETS.map((preset) => {
+                    const selected = themePreset === preset.id;
+                    return (
+                      <Pressable
+                        key={preset.id}
+                        onPress={() => {
+                          setThemePreset(preset.id);
+                        }}
+                        style={({ pressed, hovered }: any) => [
+                          styles.themePresetRow,
+                          selected && styles.themePresetRowActive,
+                          hovered && !selected && { borderColor: colors.strokeStrong },
+                          pressed && { opacity: 0.78, transform: [{ scale: 0.99 }] },
+                        ]}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Text style={[styles.modelOptionTitle, selected && { color: colors.primary }]}>{preset.name}</Text>
+                            {selected ? <Ionicons name="checkmark-circle" size={15} color={colors.primary} /> : null}
+                          </View>
+                          <Text style={styles.modelOptionSub}>{preset.tag}</Text>
                         </View>
-                        <Text style={styles.modelOptionSub}>{preset.tag}</Text>
-                      </View>
-                      <View style={styles.themeSwatchWrap}>
-                        {preset.stops.map((hex) => (
-                          <View key={hex} style={[styles.themeSwatchChip, { backgroundColor: hex }]} />
-                        ))}
-                      </View>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
+                        <View style={styles.themeSwatchWrap}>
+                          {preset.stops.map((hex) => (
+                            <View key={hex} style={[styles.themeSwatchChip, { backgroundColor: hex }]} />
+                          ))}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </View>
             </View>
           </Modal>
 
           {/* New Profile Modal */}
-          <Modal visible={newProfileModalOpen} transparent animationType="fade" onRequestClose={() => setNewProfileModalOpen(false)}>
-            <Pressable style={styles.modelModalScrim} onPress={() => setNewProfileModalOpen(false)} />
-            <View style={[styles.modelModal, { maxHeight: 340 }]}>
-              <View style={styles.rowBetween}>
-                <Text style={styles.sectionTitle}>New Profile</Text>
-                <Pressable onPress={() => setNewProfileModalOpen(false)} style={styles.iconButton}>
-                  <Ionicons name="close-outline" size={24} color={colors.text} />
-                </Pressable>
+          <Modal visible={newProfileModalOpen} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setNewProfileModalOpen(false)}>
+            <View style={styles.modalCenterWrap}>
+              <Animated.View style={[styles.modelModalScrim, webEnterAnim('scrimFadeIn', 180)]}>
+                <Pressable style={StyleSheet.absoluteFill} onPress={() => setNewProfileModalOpen(false)} />
+              </Animated.View>
+              <View style={[styles.modelModal, { maxWidth: 420 }, webEnterAnim('modalFadeIn', 200)]}>
+                <View style={styles.rowBetween}>
+                  <Text style={styles.sectionTitle}>New Profile</Text>
+                  <Pressable
+                    onPress={() => setNewProfileModalOpen(false)}
+                    style={({ pressed, hovered }: any) => [
+                      styles.iconButton,
+                      hovered && styles.iconButtonHover,
+                      pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+                    ]}
+                  >
+                    <Ionicons name="close-outline" size={20} color={colors.text} />
+                  </Pressable>
+                </View>
+                <Text style={styles.muted}>Create a new profile with its own memory, skills, and config.</Text>
+                <Label text="Profile Name" />
+                <Input value={newProfileName} onChangeText={setNewProfileName} placeholder="misal: coder / bot" autoCapitalize="none" />
+                <Button icon="add" text={creatingProfile ? "Creating..." : "Create Profile"} onPress={createProfile} />
               </View>
-              <Text style={styles.muted}>Create a new profile with its own memory, skills, and config.</Text>
-              <Label text="Profile Name" />
-              <Input value={newProfileName} onChangeText={setNewProfileName} placeholder="misal: coder / bot" autoCapitalize="none" />
-              <Button icon="add" text={creatingProfile ? "Creating..." : "Create Profile"} onPress={createProfile} />
             </View>
           </Modal>
         </View>
@@ -1436,6 +1648,11 @@ function Header({
   onModelPress,
   onStatusPress,
   onBack,
+  showSidebarToggle,
+  sidebarHidden,
+  onToggleSidebar,
+  showCenterNav,
+  onSelectTab,
 }: {
   profile: ConnectionProfile | null;
   status: Status;
@@ -1446,16 +1663,50 @@ function Header({
   onModelPress?: () => void;
   onStatusPress: () => void;
   onBack?: () => void;
+  showSidebarToggle?: boolean;
+  sidebarHidden?: boolean;
+  onToggleSidebar?: () => void;
+  showCenterNav?: boolean;
+  onSelectTab?: (t: Tab) => void;
 }) {
   const { colors, styles, isDark, toggleTheme, openThemePicker } = useTheme();
+  const activeNavTab = active === 'logs' || active === 'pulse' || active === 'settings' ? active : 'chat';
 
   return (
-    <View style={styles.headerCompact}>
-      {/* Left side: Back button (if any) + Logo */}
-      <View style={styles.headerLeftRow}>
+    <View nativeID="cockpit-header" style={styles.headerCompact}>
+      {/* Left side: Sidebar toggle (desktop) + Back button (if any) + Logo */}
+      <View style={[styles.headerLeftRow, showCenterNav && { flex: 1, minWidth: 0 }]}>
+        {showSidebarToggle && onToggleSidebar ? (
+          <Pressable
+            nativeID="cockpit-sidebar-toggle"
+            onPress={onToggleSidebar}
+            style={({ pressed, hovered }: any) => [
+              styles.headerBack,
+              !sidebarHidden && { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)' },
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+            ]}
+            accessibilityLabel={sidebarHidden ? 'Show sidebar' : 'Hide sidebar'}
+            {...(Platform.OS === 'web' ? ({ title: sidebarHidden ? 'Show sidebar (Ctrl+B)' : 'Hide sidebar (Ctrl+B)' } as any) : {})}
+          >
+            <Octicons
+              name={sidebarHidden ? 'sidebar-expand' : 'sidebar-collapse'}
+              size={15}
+              color={sidebarHidden ? colors.primary : colors.text}
+            />
+          </Pressable>
+        ) : null}
         {onBack ? (
-          <Pressable onPress={onBack} style={styles.headerBack}>
-            <Ionicons name="chevron-back" size={20} color={colors.text} />
+          <Pressable
+            onPress={onBack}
+            style={({ pressed, hovered }: any) => [
+              styles.headerBack,
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+            ]}
+            accessibilityLabel="Back"
+          >
+            <Ionicons name="chevron-back" size={19} color={colors.text} />
           </Pressable>
         ) : null}
         <View style={styles.logoRow}>
@@ -1463,14 +1714,54 @@ function Header({
         </View>
       </View>
 
+      {/* Center slot (desktop when sidebar is hidden): quick tab switcher */}
+      {showCenterNav && onSelectTab ? (
+        <View style={[styles.headerCenterNav, webEnterAnim('modalFadeIn', 180)]} nativeID="cockpit-header-center-nav">
+          {tabs.map(t => {
+            const isActive = activeNavTab === t.id;
+            return (
+              <Pressable
+                key={t.id}
+                onPress={() => onSelectTab(t.id)}
+                style={({ pressed, hovered }: any) => [
+                  styles.headerCenterNavBtn,
+                  isActive && styles.headerCenterNavBtnActive,
+                  !isActive && hovered && { backgroundColor: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(15,23,42,0.04)' },
+                  pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
+                ]}
+              >
+                <Ionicons name={t.icon} size={13} color={isActive ? colors.primary : colors.muted} />
+                <Text style={[styles.headerCenterNavText, isActive && styles.headerCenterNavTextActive]} numberOfLines={1}>{t.label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
       {/* Right side: Palette picker + Switch night/light mode */}
-      <View style={styles.headerRightRow}>
-        <Pressable onPress={openThemePicker} style={styles.themePresetBtn} accessibilityLabel="Pilih tema warna">
+      <View style={[styles.headerRightRow, showCenterNav && { flex: 1, justifyContent: 'flex-end' }]}>
+        <Pressable
+          onPress={openThemePicker}
+          style={({ pressed, hovered }: any) => [
+            styles.themePresetBtn,
+            hovered && styles.iconButtonHover,
+            pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
+          ]}
+          accessibilityLabel="Pilih tema warna"
+        >
           <Ionicons name="color-palette-outline" size={15} color={colors.primary} />
           <View style={styles.themePresetDot} />
         </Pressable>
-        <Pressable onPress={toggleTheme} style={styles.themeToggleBtn} accessibilityLabel="Toggle dark or light mode">
-          <Ionicons name={isDark ? "sunny-outline" : "moon-outline"} size={17} color={isDark ? colors.warn : colors.primary} />
+        <Pressable
+          onPress={toggleTheme}
+          style={({ pressed, hovered }: any) => [
+            styles.themeToggleBtn,
+            hovered && styles.iconButtonHover,
+            pressed && { opacity: 0.7, transform: [{ scale: 0.94 }] },
+          ]}
+          accessibilityLabel="Toggle dark or light mode"
+        >
+          <Ionicons name={isDark ? "sunny-outline" : "moon-outline"} size={16} color={isDark ? colors.warn : colors.primary} />
         </Pressable>
       </View>
     </View>
@@ -1480,14 +1771,29 @@ function Header({
 function TabBar({ active, setActive }: { active: 'chat' | 'logs' | 'pulse' | 'settings'; setActive: (t: 'chat' | 'logs' | 'pulse' | 'settings') => void }) {
   const { colors, styles } = useTheme();
   return <View style={styles.tabs} nativeID="cockpit-bottom-tabbar">
-    {tabs.map(t => <Pressable key={t.id} onPress={() => setActive(t.id)} style={[styles.tab, active === t.id && styles.tabActive]}>
-      <Ionicons name={t.icon} size={18} color={active === t.id ? colors.primary : colors.muted} />
-      <Text style={[styles.tabText, active === t.id && { color: colors.text }]} numberOfLines={1}>{t.label}</Text>
-    </Pressable>)}
+    {tabs.map(t => {
+      const isActive = active === t.id;
+      return (
+        <Pressable
+          key={t.id}
+          onPress={() => setActive(t.id)}
+          style={({ pressed }: any) => [
+            styles.tab,
+            isActive && styles.tabActive,
+            pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
+          ]}
+        >
+          <View style={[styles.tabIconPill, isActive && styles.tabIconPillActive]}>
+            <Ionicons name={t.icon} size={18} color={isActive ? colors.primary : colors.muted} />
+          </View>
+          <Text style={[styles.tabText, isActive && { color: colors.text, fontWeight: '800' }]} numberOfLines={1}>{t.label}</Text>
+        </Pressable>
+      );
+    })}
   </View>;
 }
 
-function ConnectScreen({ profiles, active, status, error, statusPayload, onSelect, onSave, onDelete }: any) {
+function ConnectScreen({ isDesktop, profiles, active, status, error, statusPayload, onSelect, onSave, onDelete }: any) {
   const { colors, styles } = useTheme();
   const [name, setName] = useState(active?.name || 'Hermes Agent');
   const [baseUrl, setBaseUrl] = useState(active?.baseUrl || '');
@@ -1516,7 +1822,7 @@ function ConnectScreen({ profiles, active, status, error, statusPayload, onSelec
     lastUsedAt: Date.now()
   });
 
-  return <ScrollView contentContainerStyle={styles.onboardingScreen}>
+  return <ScrollView contentContainerStyle={[styles.onboardingScreen, Platform.OS === 'web' && ({ paddingTop: 'max(16px, env(safe-area-inset-top, 16px))' } as any), isDesktop && { maxWidth: 480, width: '100%', alignSelf: 'center' }]}>
     <View style={styles.hero}>
       <Text style={styles.eyebrow}>Hermes Cockpit</Text>
       <Text style={styles.heroTitle}>Pocket cockpit</Text>
@@ -1528,17 +1834,17 @@ function ConnectScreen({ profiles, active, status, error, statusPayload, onSelec
       <Label text="URL Dashboard" /><Input value={baseUrl} onChangeText={setBaseUrl} autoCapitalize="none" placeholder="http://<server-ip>:8088" />
       <Label text="Username" /><Input value={username} onChangeText={setUsername} autoCapitalize="none" placeholder="username" />
       <Label text="Password" /><Input value={password} onChangeText={setPassword} secureTextEntry placeholder="••••••••" />
-      <View style={{ height: 6 }} />
+      <View style={{ height: 4 }} />
       <Button icon="flash-outline" text={status === 'testing' ? 'Connecting...' : 'Connect to Hermes'} onPress={save} />
       {error ? <Text style={styles.error}>{error}</Text> : null}
       {statusPayload ? <Text style={styles.success}>REST OK · {safeText(statusPayload.version || statusPayload.hermes_version || 'Hermes')}</Text> : null}
-      <Pressable onPress={() => setAdvanced(v => !v)} style={styles.advancedLink}><Text style={styles.advancedText}>Other options</Text><Ionicons name={advanced ? 'chevron-up' : 'chevron-down'} size={16} color={colors.primary2} /></Pressable>
+      <Pressable onPress={() => setAdvanced(v => !v)} style={({ pressed }: any) => [styles.advancedLink, pressed && { opacity: 0.7 }]}><Text style={styles.advancedText}>Other options</Text><Ionicons name={advanced ? 'chevron-up' : 'chevron-down'} size={16} color={colors.primary2} /></Pressable>
       {advanced ? <View style={styles.advancedPanel}>
         <Label text="Profile name" /><Input value={name} onChangeText={setName} placeholder="Hermes Agent" />
         <Label text="Session token (optional)" /><Input value={token} onChangeText={setToken} autoCapitalize="none" secureTextEntry placeholder="Usually auto-discovered" />
       </View> : null}
     </Card>
-    {profiles.length ? <Card><Text style={styles.sectionTitle}>Saved backends</Text>{profiles.map((p: ConnectionProfile) => <Pressable key={p.id} style={styles.listItem} onPress={() => onSelect(p)}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{p.name}</Text><Text style={styles.listSub} numberOfLines={1}>{p.baseUrl} · {p.authMode || 'auto'}</Text></View><Pressable onPress={() => onDelete(p.id)} style={styles.compactIcon}><Ionicons name="trash-outline" size={17} color={colors.bad} /></Pressable></Pressable>)}</Card> : null}
+    {profiles.length ? <Card><Text style={styles.sectionTitle}>Saved backends</Text>{profiles.map((p: ConnectionProfile) => <Pressable key={p.id} style={({ pressed, hovered }: any) => [styles.listItem, hovered && { borderColor: colors.strokeStrong }, pressed && { opacity: 0.78 }]} onPress={() => onSelect(p)}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{p.name}</Text><Text style={styles.listSub} numberOfLines={1}>{p.baseUrl} · {p.authMode || 'auto'}</Text></View><Pressable onPress={() => onDelete(p.id)} style={({ pressed }: any) => [styles.compactIcon, pressed && { opacity: 0.65 }]}><Ionicons name="trash-outline" size={16} color={colors.bad} /></Pressable></Pressable>)}</Card> : null}
   </ScrollView>;
 }
 
@@ -1674,7 +1980,7 @@ function smartMergeTranscript(committed: string, incoming: string): string {
   return `${c} ${inc}`;
 }
 
-function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
+function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
   const { colors, styles, isDark } = useTheme();
   const sidebarSearchRef = useRef<any>(null);
 
@@ -1683,12 +1989,17 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        sidebarSearchRef.current?.focus?.();
+        if (desktopSidebarHidden) {
+          onEnsureDesktopSidebarVisible?.();
+          setTimeout(() => sidebarSearchRef.current?.focus?.(), 230);
+        } else {
+          sidebarSearchRef.current?.focus?.();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showDesktopSidebar]);
+  }, [showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const activeSessionObj = useMemo(() => sessions.find((s: SessionSummary) => sessionId(s) === activeSession), [sessions, activeSession]);
   // Model sesi menang atas model default profil — biar pill ikut sesi yang dibuka.
@@ -1831,8 +2142,10 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     }
   };
 
-  const resumeSessionHydrated = async (sid: string) => {
-    const r: any = await rpc.resumeSession(sid);
+  const resumeSessionHydrated = async (sid: string, client?: any) => {
+    const activeRpc = client || getRpc?.() || rpc;
+    if (!activeRpc) throw new Error('Hermes WebSocket is not connected');
+    const r: any = await activeRpc.resumeSession(sid);
     onPendingPrompts?.(sid, r?.prompts);
     return r;
   };
@@ -3152,7 +3465,8 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
   const closeDrawer = useCallback((afterClose?: () => void) => {
     Animated.timing(drawerSlideAnim, {
       toValue: 0,
-      duration: 220,
+      duration: 210,
+      easing: Easing.out(Easing.cubic),
       useNativeDriver: false,
     }).start(({ finished }) => {
       if (finished) {
@@ -3418,7 +3732,7 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
         return;
       case '/model':
         onNavigate('ops', 'hub');
-        setInfoModal({ title: '/model', body: 'Pick a model from the model pill in the top header (sparkles icon).' });
+        setInfoModal({ title: '/model', body: 'Pick a model from the selector above the message box.' });
         return;
       case '/status':
         await execSlashOnBackend(name, raw);
@@ -3552,17 +3866,26 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     scrollToBottom(false);
     let pendingId = ''; // id bubble user yang akan ditandai gagal kalau submit error
     try {
+      const liveRpc = () => getRpc?.() || rpc;
+      const reattachSession = async (client: any) => {
+        const r: any = storedSid ? await resumeSessionHydrated(storedSid, client) : await client.createSession();
+        runtimeSid = runtimeIdFromRpc(r);
+        storedSid = storedIdFromRpc(r) || storedSid || runtimeSid;
+        setActiveRuntimeSession(runtimeSid);
+        setActiveSession(storedSid);
+        if (storedSid) saveLastSessionId(storedSid).catch(() => undefined);
+        return r;
+      };
       const ensureSession = async () => {
-        if (!rpc?.connected && onReconnect) {
+        let client = liveRpc();
+        if (!client?.connected && onReconnect) {
           await onReconnect();
+          client = liveRpc();
+          runtimeSid = '';
         }
+        if (!client) throw new Error('Hermes WebSocket is not connected');
         if (!runtimeSid) {
-          const r: any = storedSid ? await resumeSessionHydrated(storedSid) : await rpc.createSession();
-          runtimeSid = runtimeIdFromRpc(r);
-          storedSid = storedIdFromRpc(r) || storedSid || runtimeSid;
-          setActiveRuntimeSession(runtimeSid);
-          setActiveSession(storedSid);
-          if (storedSid) saveLastSessionId(storedSid).catch(() => undefined);
+          const r: any = await reattachSession(client);
           if (r?.messages && messages.length === 0) setMessages(normalizeMessages(r.messages));
         }
         return runtimeSid;
@@ -3570,25 +3893,30 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
       await ensureSession();
 
-      // Execute an RPC action on the live session, auto-recovering if the socket closed or runtime session expired
-      const withSessionRetry = async <T,>(action: (sid: string) => Promise<T>): Promise<T> => {
+      // Execute an RPC action on the live session, auto-recovering if the socket closed or lost subscription
+      const withSessionRetry = async <T,>(action: (client: any, sid: string) => Promise<T>): Promise<T> => {
         try {
-          if (!rpc?.connected && onReconnect) {
+          let client = liveRpc();
+          if (!client?.connected && onReconnect) {
             await onReconnect();
+            client = liveRpc();
+            await reattachSession(client);
           }
-          return await action(runtimeSid);
+          if (!client) throw new Error('Hermes WebSocket is not connected');
+          return await action(client, runtimeSid);
         } catch (err: any) {
           if (/not connected|not open|socket closed/i.test(err?.message)) {
             if (onReconnect) await onReconnect();
-            return await action(runtimeSid);
+            const client = liveRpc();
+            if (!client) throw err;
+            await reattachSession(client);
+            return await action(client, runtimeSid);
           }
-          if (/session not found/i.test(err?.message)) {
-            const r: any = storedSid ? await resumeSessionHydrated(storedSid) : await rpc.createSession();
-            runtimeSid = runtimeIdFromRpc(r);
-            storedSid = storedIdFromRpc(r) || storedSid || runtimeSid;
-            setActiveRuntimeSession(runtimeSid);
-            setActiveSession(storedSid);
-            return await action(runtimeSid);
+          if (/session not found|permission_denied|resume required/i.test(err?.message)) {
+            const client = liveRpc();
+            if (!client) throw err;
+            await reattachSession(client);
+            return await action(client, runtimeSid);
           }
           throw err;
         }
@@ -3599,9 +3927,9 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
       const pendingAttachments = [...attachments];
       for (const att of pendingAttachments) {
         if (att.type === 'image') {
-          await withSessionRetry(sid => rpc.attachImageBytes(sid, att.name, att.base64));
+          await withSessionRetry((client, sid) => client.attachImageBytes(sid, att.name, att.base64));
         } else {
-          const res: any = await withSessionRetry(sid => rpc.attachFile(sid, att.name, att.dataUrl));
+          const res: any = await withSessionRetry((client, sid) => client.attachFile(sid, att.name, att.dataUrl));
           if (res?.ref_text) {
             fileRefs.push(res.ref_text);
           }
@@ -3619,10 +3947,11 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
         : pendingAttachments.map(a => `📎 ${a.name}`).join('\n');
 
       pendingId = makeId();
+      const submissionId = (globalThis as any)?.crypto?.randomUUID?.() || `cockpit-${pendingId}`;
       setMessages((m: Message[]) => [...m, { id: pendingId, role: 'user', text: userDisplay, parts: [{ kind: 'text', text: userDisplay }], at: Date.now() }]);
       setPrompt('');
       setAttachments([]);
-      const receipt: any = await withSessionRetry(sid => rpc.submitPrompt(sid, promptToSend));
+      const receipt: any = await withSessionRetry((client, sid) => client.submitPrompt(sid, promptToSend, submissionId));
       // Prompt sudah diterima gateway: grace boleh lebih pendek, tapi tetap beri
       // ruang sampai baris user baru muncul di transcript.
       submitGraceUntilRef.current = Math.max(submitGraceUntilRef.current, Date.now() + 3000);
@@ -3743,89 +4072,179 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
     }
   }, [activeTab, showDesktopSidebar, scrollToBottom]);
 
-  return <View style={[styles.chatRoot, showDesktopSidebar && { flexDirection: 'row' }]}>
-    {showDesktopSidebar ? (
-      <View style={styles.desktopSidebar} nativeID="cockpit-desktop-sidebar">
-        <View style={styles.desktopNavRow}>
-          {tabs.map(t => {
-            const isActive = (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat') === t.id;
+  const renderSessionBrowser = (isDrawer: boolean) => (
+    <>
+      {onProfilePress ? (
+        <Pressable
+          onPress={() => (isDrawer ? closeDrawer(() => onProfilePress()) : onProfilePress())}
+          style={({ pressed, hovered }: any) => [
+            styles.profilePill,
+            { alignSelf: 'flex-start', maxWidth: '100%' },
+            hovered && styles.iconButtonHover,
+            pressed && { opacity: 0.72, transform: [{ scale: 0.97 }] },
+          ]}
+          accessibilityLabel="Switch Hermes profile"
+        >
+          <Ionicons name="person-circle-outline" size={14} color={colors.primary} />
+          <Text style={styles.profilePillText} numberOfLines={1}>{currentProfileName}</Text>
+          <Ionicons name="chevron-down" size={11} color={colors.muted} />
+        </Pressable>
+      ) : null}
+      <Button
+        text="New chat"
+        icon="add-outline"
+        onPress={() => (isDrawer ? closeDrawer(() => { void newSession(); }) : void newSession())}
+      />
+      <View style={styles.drawerFilterRow}>
+        <Pressable
+          onPress={() => { setDrawerMode('chats'); void syncRunningSessions(); loadSessions(true, 0, 'chats').catch(e => setErr(e.message)); }}
+          style={({ pressed }: any) => [styles.drawerFilterPill, drawerMode === 'chats' && styles.drawerFilterPillActive, pressed && { opacity: 0.8 }]}
+        >
+          <Text style={[styles.drawerFilterText, drawerMode !== 'chats' && { color: colors.muted }]}>Chat</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => { setDrawerMode('cron'); void syncRunningSessions(); loadSessions(true, 0, 'cron').catch(e => setErr(e.message)); }}
+          style={({ pressed }: any) => [styles.drawerFilterPill, drawerMode === 'cron' && styles.drawerFilterPillActive, pressed && { opacity: 0.8 }]}
+        >
+          <Text style={[styles.drawerFilterText, drawerMode !== 'cron' && { color: colors.muted }]}>Cron</Text>
+        </Pressable>
+      </View>
+      <View style={styles.sidebarSearchWrap}>
+        <Ionicons name="search-outline" size={14} color={colors.muted} />
+        <TextInput
+          ref={isDrawer ? undefined : sidebarSearchRef}
+          value={drawerQuery}
+          onChangeText={setDrawerQuery}
+          placeholder={drawerMode === 'cron' ? 'Search cron…' : (isDrawer ? 'Cari sesi…' : 'Search sessions… (Ctrl+K)')}
+          placeholderTextColor={colors.faint}
+          style={styles.chatSearchInput}
+        />
+        {drawerQuery ? (
+          <Pressable onPress={() => setDrawerQuery('')} hitSlop={8}>
+            <Ionicons name="close-circle" size={14} color={colors.muted} />
+          </Pressable>
+        ) : null}
+      </View>
+      {loadingSessions && drawerSessions.length === 0 ? <LoadingBlock label="Loading sessions…" compact /> : (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ gap: 4, paddingBottom: 20 }}
+          showsVerticalScrollIndicator={false}
+          onScroll={(event) => { if (isNearScrollEnd(event)) loadSessions(false).catch(e => setErr(e.message)); }}
+          scrollEventThrottle={240}
+        >
+          {drawerSessions.map(s => {
+            const sid = sessionId(s);
+            const isRunning = isSessionRunning(sid);
+            const isSel = activeSession === sid;
             return (
-              <Pressable
-                key={t.id}
-                onPress={() => onSelectTab?.(t.id)}
-                style={[styles.desktopNavBtn, isActive && styles.desktopNavBtnActive]}
-              >
-                <Ionicons name={t.icon} size={15} color={isActive ? colors.primary : colors.muted} />
-                <Text style={[styles.desktopNavText, isActive && styles.desktopNavTextActive]} numberOfLines={1}>{t.label}</Text>
-              </Pressable>
+              <View key={sid} style={[styles.drawerItem, isSel && styles.drawerItemSelected]}>
+                <Pressable
+                  style={({ pressed }: any) => [{ flex: 1, minWidth: 0 }, pressed && { opacity: 0.72 }]}
+                  onPress={() => {
+                    if (isDrawer) closeDrawer();
+                    void openSession(sid);
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    {isRunning ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3.5, backgroundColor: isDark ? 'rgba(34,197,94,0.18)' : 'rgba(22,163,74,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 99 }}>
+                        <View style={{ width: 5, height: 5, borderRadius: 99, backgroundColor: '#22c55e' }} />
+                        <Text style={{ fontSize: 8.5, fontWeight: '800', color: isDark ? '#4ade80' : '#16a34a', letterSpacing: 0.3 }}>{isDrawer ? 'RUNNING' : 'RUN'}</Text>
+                      </View>
+                    ) : null}
+                    <Text style={[styles.listTitle, { flexShrink: 1 }, isSel && { color: colors.primary }]} numberOfLines={1}>{titleOf(s)}</Text>
+                  </View>
+                  <Text style={styles.listSub} numberOfLines={1}>{shortId(sid)} · {safeText(s.message_count ?? 0)} msgs</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => openRename(sid, titleOf(s))}
+                  style={({ pressed, hovered }: any) => [
+                    styles.drawerRenameBtn,
+                    hovered && styles.iconButtonHover,
+                    pressed && { opacity: 0.65, transform: [{ scale: 0.92 }] },
+                  ]}
+                  accessibilityLabel="Edit session"
+                >
+                  <Ionicons name="create-outline" size={15} color={colors.muted} />
+                </Pressable>
+              </View>
             );
           })}
-        </View>
-        <Button text="New chat" icon="add-outline" onPress={() => { void newSession(); }} />
-        <View style={styles.drawerFilterRow}>
-          <Pressable onPress={() => { setDrawerMode('chats'); void syncRunningSessions(); loadSessions(true, 0, 'chats').catch(e => setErr(e.message)); }} style={[styles.drawerFilterPill, drawerMode === 'chats' && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>Chat</Text></Pressable>
-          <Pressable onPress={() => { setDrawerMode('cron'); void syncRunningSessions(); loadSessions(true, 0, 'cron').catch(e => setErr(e.message)); }} style={[styles.drawerFilterPill, drawerMode === 'cron' && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>Cron</Text></Pressable>
-        </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: colors.stroke, backgroundColor: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)' }}>
-          <Ionicons name="search-outline" size={14} color={colors.muted} />
-          <TextInput
-            ref={sidebarSearchRef}
-            value={drawerQuery}
-            onChangeText={setDrawerQuery}
-            placeholder={drawerMode === 'cron' ? 'Search cron…' : 'Search sessions… (Ctrl+K)'}
-            placeholderTextColor={colors.faint}
-            style={{ flex: 1, paddingVertical: 7, fontSize: 12, color: colors.text }}
-          />
-          {drawerQuery ? (
-            <Pressable onPress={() => setDrawerQuery('')} hitSlop={8}>
-              <Ionicons name="close-circle" size={14} color={colors.muted} />
-            </Pressable>
-          ) : null}
-        </View>
-        {loadingSessions && drawerSessions.length === 0 ? <LoadingBlock label="Loading sessions…" compact /> : (
-          <ScrollView
-            style={{ flex: 1 }}
-            contentContainerStyle={{ gap: 6, paddingBottom: 16 }}
-            onScroll={(event) => { if (isNearScrollEnd(event)) loadSessions(false).catch(e => setErr(e.message)); }}
-            scrollEventThrottle={240}
-          >
-            {drawerSessions.map(s => {
-              const sid = sessionId(s);
-              const isRunning = isSessionRunning(sid);
+          {loadingMoreSessions ? <LoadingBlock label="Loading more…" compact /> : sessionsHasMore ? <Text style={styles.mutedCenter}>Scroll for more</Text> : null}
+        </ScrollView>
+      )}
+    </>
+  );
+
+  return <View style={[styles.chatRoot, showDesktopSidebar && { flexDirection: 'row' }]}>
+    {showDesktopSidebar ? (
+      <View
+        nativeID="cockpit-desktop-sidebar"
+        pointerEvents={desktopSidebarHidden ? 'none' : 'auto'}
+        accessibilityElementsHidden={!!desktopSidebarHidden}
+        style={[
+          styles.desktopSidebar,
+          desktopSidebarHidden && styles.desktopSidebarHidden,
+          Platform.OS === 'web'
+            ? ({ visibility: desktopSidebarHidden ? 'hidden' : 'visible' } as any)
+            : desktopSidebarHidden && { display: 'none' },
+        ]}
+        {...(Platform.OS === 'web' ? ({ 'aria-hidden': !!desktopSidebarHidden } as any) : {})}
+      >
+        <View
+          nativeID="cockpit-desktop-sidebar-inner"
+          style={[
+            styles.desktopSidebarInner,
+            desktopSidebarHidden && { transform: [{ translateX: -10 }] },
+          ]}
+        >
+          <View style={styles.desktopNavRow}>
+            {tabs.map(t => {
+              const isActive = (activeTab === 'logs' || activeTab === 'pulse' || activeTab === 'settings' ? activeTab : 'chat') === t.id;
               return (
-                <View key={sid} style={[styles.desktopSidebarItem, activeSession === sid && styles.selected]}>
-                  <Pressable style={{ flex: 1, minWidth: 0 }} onPress={() => { void openSession(sid); }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      {isRunning ? (
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3.5, backgroundColor: isDark ? 'rgba(34,197,94,0.18)' : 'rgba(22,163,74,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 99 }}>
-                          <View style={{ width: 5, height: 5, borderRadius: 99, backgroundColor: '#22c55e' }} />
-                          <Text style={{ fontSize: 8.5, fontWeight: '800', color: isDark ? '#4ade80' : '#16a34a', letterSpacing: 0.3 }}>RUN</Text>
-                        </View>
-                      ) : null}
-                      <Text style={[styles.listTitle, { flexShrink: 1 }]} numberOfLines={1}>{titleOf(s)}</Text>
-                    </View>
-                    <Text style={styles.listSub} numberOfLines={1}>{shortId(sid)} · {safeText(s.message_count ?? 0)} msgs</Text>
-                  </Pressable>
-                  <Pressable onPress={() => openRename(sid, titleOf(s))} style={styles.drawerRenameBtn}>
-                    <Ionicons name="create-outline" size={15} color={colors.muted} />
-                  </Pressable>
-                </View>
+                <Pressable
+                  key={t.id}
+                  onPress={() => onSelectTab?.(t.id)}
+                  style={({ pressed }: any) => [
+                    styles.desktopNavBtn,
+                    isActive && styles.desktopNavBtnActive,
+                    pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
+                  ]}
+                >
+                  <Ionicons name={t.icon} size={15} color={isActive ? colors.primary : colors.muted} />
+                  <Text style={[styles.desktopNavText, isActive && styles.desktopNavTextActive]} numberOfLines={1}>{t.label}</Text>
+                </Pressable>
               );
             })}
-            {loadingMoreSessions ? <LoadingBlock label="Loading more…" compact /> : sessionsHasMore ? <Text style={styles.mutedCenter}>Scroll for more</Text> : null}
-          </ScrollView>
-        )}
+          </View>
+          {renderSessionBrowser(false)}
+        </View>
       </View>
     ) : null}
     <Animated.View style={[{ flex: 1, minWidth: 0 }, showDesktopSidebar && activeTab !== 'chat' && { display: 'none' }, chatTabAnimStyle]}>
-    <View style={styles.chatTopBar}>
+    <View nativeID="cockpit-chat-topbar" style={styles.chatTopBar}>
       {!showDesktopSidebar ? (
-        <Pressable onPress={openDrawer} style={styles.iconButton} accessibilityLabel="Open chats"><Ionicons name="menu-outline" size={24} color={colors.text} /></Pressable>
+        <Pressable
+          onPress={openDrawer}
+          style={({ pressed, hovered }: any) => [
+            styles.iconButton,
+            hovered && styles.iconButtonHover,
+            pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+          ]}
+          accessibilityLabel="Open chats"
+        >
+          <Ionicons name="menu-outline" size={22} color={colors.text} />
+        </Pressable>
       ) : null}
-      <View style={{ flex: 1 }}>
-        <Pressable disabled={!activeSession} onPress={() => activeSession && openRename(activeSession, activeSessionTitle)} style={styles.chatTitleRow}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Pressable
+          disabled={!activeSession}
+          onPress={() => activeSession && openRename(activeSession, activeSessionTitle)}
+          style={({ pressed }: any) => [styles.chatTitleRow, pressed && activeSession && { opacity: 0.7 }]}
+        >
           <Text style={styles.chatTitle} numberOfLines={1}>{activeSessionTitle}</Text>
-          {activeSession ? <Ionicons name="create-outline" size={14} color={colors.faint} /> : null}
+          {activeSession ? <Ionicons name="create-outline" size={13} color={colors.faint} /> : null}
         </Pressable>
         <View style={styles.chatSubRow}>
           {status === 'error' ? (
@@ -3844,30 +4263,30 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
             </>
           ) : allClear ? (
             <>
-              <Text style={{ fontSize: 7, color: isDark ? '#38bdf8' : '#0284c7' }}>✦</Text>
-              <Text style={[styles.statusIndicatorText, { color: isDark ? '#38bdf8' : '#0284c7' }]} numberOfLines={1}>
-                ALL CLEAR
+              <View style={[styles.statusIndicatorDot, { backgroundColor: colors.good }]} />
+              <Text style={[styles.statusIndicatorText, { color: colors.muted }]} numberOfLines={1}>
+                Ready
               </Text>
             </>
           ) : isResponding ? (
             <>
-              <Animated.View style={[styles.statusIndicatorDot, { backgroundColor: isDark ? '#22d3ee' : '#0284c7', opacity: beaconPulse }]} />
-              <Text style={[styles.statusIndicatorText, { color: isDark ? '#22d3ee' : '#0284c7' }]} numberOfLines={1}>
-                STREAMING
+              <Animated.View style={[styles.statusIndicatorDot, { backgroundColor: colors.primary2, opacity: beaconPulse }]} />
+              <Text style={[styles.statusIndicatorText, { color: colors.primary2 }]} numberOfLines={1}>
+                Streaming
               </Text>
             </>
           ) : isProcessing ? (
             <>
-              <Animated.View style={[styles.statusIndicatorDot, { backgroundColor: isDark ? '#60a5fa' : '#2563eb', opacity: beaconPulse }]} />
-              <Text style={[styles.statusIndicatorText, { color: isDark ? '#60a5fa' : '#2563eb' }]} numberOfLines={1}>
-                PROCESSING
+              <Animated.View style={[styles.statusIndicatorDot, { backgroundColor: colors.primary, opacity: beaconPulse }]} />
+              <Text style={[styles.statusIndicatorText, { color: colors.primary }]} numberOfLines={1}>
+                Processing
               </Text>
             </>
           ) : (
             <>
-              <View style={[styles.statusIndicatorDot, { backgroundColor: isDark ? '#22c55e' : '#16a34a' }]} />
-              <Text style={[styles.statusIndicatorText, { color: isDark ? '#94a3b8' : '#64748b' }]} numberOfLines={1}>
-                IDLE
+              <View style={[styles.statusIndicatorDot, { backgroundColor: colors.faint }]} />
+              <Text style={[styles.statusIndicatorText, { color: colors.muted }]} numberOfLines={1}>
+                Idle
               </Text>
             </>
           )}
@@ -3876,18 +4295,32 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
         <Pressable
           onPress={() => setSearchOpen(prev => !prev)}
-          style={styles.iconButton}
+          style={({ pressed, hovered }: any) => [
+            styles.iconButton,
+            searchOpen && { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)' },
+            hovered && styles.iconButtonHover,
+            pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+          ]}
           accessibilityLabel="Search chats"
         >
-          <Ionicons name={searchOpen ? "close-outline" : "search-outline"} size={21} color={searchOpen ? colors.primary : colors.text} />
+          <Ionicons name={searchOpen ? "close-outline" : "search-outline"} size={19} color={searchOpen ? colors.primary : colors.text} />
         </Pressable>
-        <Pressable onPress={newSession} disabled={!connected} style={styles.iconButton} accessibilityLabel="New chat">
-          <Ionicons name="add-outline" size={24} color={connected ? colors.text : colors.faint} />
+        <Pressable
+          onPress={newSession}
+          disabled={!connected}
+          style={({ pressed, hovered }: any) => [
+            styles.iconButton,
+            hovered && connected && styles.iconButtonHover,
+            pressed && connected && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+          ]}
+          accessibilityLabel="New chat"
+        >
+          <Ionicons name="add-outline" size={22} color={connected ? colors.text : colors.faint} />
         </Pressable>
       </View>
     </View>
     {searchOpen ? (
-      <View style={styles.chatSearchBar}>
+      <View style={[styles.chatSearchBar, webEnterAnim('searchBarEnter', 180)]}>
         <View style={styles.chatSearchInputWrapper}>
           <Ionicons name="search-outline" size={14} color={colors.primary} />
           <TextInput
@@ -3920,13 +4353,13 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
         {searchMatches.length > 1 ? (
           <View style={styles.searchNavControls}>
-            <Text style={styles.chatSearchBadgeText}>
+            <Text style={[styles.chatSearchBadgeText, TABULAR_NUMS_STYLE]}>
               {searchMatchIndex + 1}/{searchMatches.length}
             </Text>
             <Pressable
               onPress={() => scrollToMatch(searchMatchIndex - 1)}
               hitSlop={8}
-              style={styles.searchNavBtn}
+              style={({ pressed }: any) => [styles.searchNavBtn, pressed && { opacity: 0.65 }]}
               accessibilityLabel="Previous"
             >
               <Ionicons name="chevron-up" size={15} color={colors.text} />
@@ -3934,7 +4367,7 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
             <Pressable
               onPress={() => scrollToMatch(searchMatchIndex + 1)}
               hitSlop={8}
-              style={styles.searchNavBtn}
+              style={({ pressed }: any) => [styles.searchNavBtn, pressed && { opacity: 0.65 }]}
               accessibilityLabel="Next"
             >
               <Ionicons name="chevron-down" size={15} color={colors.text} />
@@ -3952,12 +4385,12 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
       </View>
     ) : null}
     {err ? (
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingBottom: 6 }}>
-        <Text style={[styles.errorInline, { flex: 1 }]}>{err}</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingVertical: 6 }}>
+        <Text style={[styles.errorInline, { flex: 1, paddingHorizontal: 0, paddingBottom: 0 }]}>{err}</Text>
         {lastSubmittedTextRef.current ? (
           <Pressable
             onPress={() => { setErr(''); void submit(lastSubmittedTextRef.current); }}
-            style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: 1, borderColor: colors.bad }}
+            style={({ pressed }: any) => [{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: colors.bad }, pressed && { opacity: 0.65 }]}
           >
             <Text style={{ fontSize: 11.5, fontWeight: '700', color: colors.bad }}>Retry</Text>
           </Pressable>
@@ -3991,99 +4424,125 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
           <Pressable
             onPress={() => void onReconnect?.()}
             hitSlop={8}
-            style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: isDark ? '#fbbf24' : '#d97706' }}
+            style={({ pressed }: any) => [{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, borderWidth: 1, borderColor: isDark ? '#fbbf24' : '#d97706' }, pressed && { opacity: 0.65 }]}
           >
             <Text style={{ fontSize: 10, fontWeight: '700', color: isDark ? '#fbbf24' : '#d97706' }}>Sambung ulang</Text>
           </Pressable>
         ) : null}
       </View>
     ) : null}
-    <ScrollView
-      ref={scrollRef}
-      contentContainerStyle={[
-        styles.chatMessages,
-        searchOpen && { paddingTop: 22 },
-        isDesktop && { maxWidth: 900, width: '100%', alignSelf: 'center', paddingHorizontal: 20 },
-        Platform.OS === 'web' && textScale !== 1 ? ({ zoom: textScale } as any) : null,
-      ]}
-      onScroll={onChatScroll}
-      scrollEventThrottle={60}
-      onTouchStart={() => { isUserTouchingRef.current = true; }}
-      onTouchEnd={() => { isUserTouchingRef.current = false; }}
-      onScrollBeginDrag={() => { isUserTouchingRef.current = true; }}
-      onScrollEndDrag={() => { isUserTouchingRef.current = false; }}
-      onContentSizeChange={(_w: number, h: number) => {
-        const grew = h > contentHeightRef.current;
-        contentHeightRef.current = h;
-        if (grew && stickToBottomRef.current) autoScrollToBottom(!(busy || isResponding));
-      }}
-      onLayout={() => { if (stickToBottomRef.current) autoScrollToBottom(false); }}
-    >
-      {searchOpen ? <View style={{ height: 10 }} /> : null}
-      {status === 'testing' ? (
-        <LoadingBlock label="Connecting to Hermes…" />
-      ) : (loadingMessages && visibleMessages.length === 0) ? (
-        <LoadingBlock label="Loading chat…" />
-      ) : visibleMessages.length ? (
-        renderMessages()
-      ) : (
-        <View style={styles.centerPane}>
-          <Ionicons name="sparkles-outline" size={32} color={colors.primary2} />
-          <Text style={styles.sectionTitle}>How can Hermes help?</Text>
-          <Text style={styles.mutedCenter}>Start typing, or open the menu to pick an earlier session.</Text>
-        </View>
-      )}
-      {isBusyOrActive ? (
-        <View style={{ marginVertical: 3 }}>
-          <ActivitySummaryLine
-            parts={currentTurnToolCalls}
-            tokens={liveTurnTokens}
-            model={pillModel}
-            isLive={true}
-          />
-          {isThinking && !isResponding ? (
-            <ThinkingProcessCard
-              seconds={thinkingSeconds}
-              label={turn.remote ? 'Dikerjakan di perangkat lain…' : (liveActivity.active ? liveActivity.label : undefined)}
-              reasoningText={streamingReasoning}
+    <View style={{ flex: 1, position: 'relative' }}>
+      <ScrollView
+        ref={scrollRef}
+        contentContainerStyle={[
+          styles.chatMessages,
+          searchOpen && { paddingTop: 18 },
+          isDesktop && { maxWidth: 820, width: '100%', alignSelf: 'center', paddingHorizontal: 24 },
+          Platform.OS === 'web' && textScale !== 1 ? ({ zoom: textScale } as any) : null,
+        ]}
+        onScroll={onChatScroll}
+        scrollEventThrottle={60}
+        onTouchStart={() => { isUserTouchingRef.current = true; }}
+        onTouchEnd={() => { isUserTouchingRef.current = false; }}
+        onScrollBeginDrag={() => { isUserTouchingRef.current = true; }}
+        onScrollEndDrag={() => { isUserTouchingRef.current = false; }}
+        onContentSizeChange={(_w: number, h: number) => {
+          const grew = h > contentHeightRef.current;
+          contentHeightRef.current = h;
+          if (grew && stickToBottomRef.current) autoScrollToBottom(!(busy || isResponding));
+        }}
+        onLayout={() => { if (stickToBottomRef.current) autoScrollToBottom(false); }}
+      >
+        {searchOpen ? <View style={{ height: 8 }} /> : null}
+        {status === 'testing' ? (
+          <LoadingBlock label="Connecting to Hermes…" />
+        ) : (loadingMessages && visibleMessages.length === 0) ? (
+          <LoadingBlock label="Loading chat…" />
+        ) : visibleMessages.length ? (
+          renderMessages()
+        ) : (
+          <View style={styles.centerPane}>
+            <View style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: isDark ? 'rgba(59,130,246,0.12)' : 'rgba(0,82,255,0.08)', alignItems: 'center', justifyContent: 'center', marginBottom: 4 }}>
+              <Ionicons name="chatbubble-ellipses-outline" size={24} color={colors.muted} />
+            </View>
+            <Text style={styles.sectionTitle}>How can Hermes help?</Text>
+            <Text style={styles.mutedCenter}>Start typing below, or open sessions to resume an earlier thread.</Text>
+          </View>
+        )}
+        {isBusyOrActive ? (
+          <View style={{ marginVertical: 3 }}>
+            <ActivitySummaryLine
+              parts={currentTurnToolCalls}
+              tokens={liveTurnTokens}
+              model={pillModel}
+              isLive={true}
             />
-          ) : null}
-        </View>
+            {isThinking && !isResponding ? (
+              <ThinkingProcessCard
+                seconds={thinkingSeconds}
+                label={turn.remote ? 'Dikerjakan di perangkat lain…' : (liveActivity.active ? liveActivity.label : undefined)}
+                reasoningText={streamingReasoning}
+              />
+            ) : null}
+          </View>
+        ) : null}
+      </ScrollView>
+      {showJumpToLatest ? (
+        <Pressable
+          onPress={() => { stickToBottomRef.current = true; setShowJumpToLatest(false); scrollToBottom(true); }}
+          style={({ pressed, hovered }: any) => [
+            styles.jumpLatestPill,
+            webEnterAnim('floatPillEnter', 180),
+            hovered && { borderColor: colors.primary2 },
+            pressed && { opacity: 0.78, transform: [{ scale: 0.96 }] },
+          ]}
+        >
+          <Ionicons name="arrow-down" size={13} color={colors.primary} />
+          <Text style={{ fontSize: 11.5, fontWeight: '600', color: colors.text }}>Latest</Text>
+        </Pressable>
       ) : null}
-    </ScrollView>
-    <View style={isDesktop ? { width: '100%', maxWidth: 900, alignSelf: 'center' } : undefined}>
-    {queuedAdmission ? (
-      <View style={{
-        flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 12, marginBottom: 6,
-        paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10,
-        backgroundColor: colors.card, borderWidth: 1, borderColor: colors.warn
-      }}>
+    </View>
+    <View style={isDesktop ? { width: '100%', maxWidth: 820, alignSelf: 'center', paddingHorizontal: 10 } : undefined}>
+      {queuedAdmission ? (
+      <View style={[
+        webEnterAnim('floatPillEnter', 180),
+        {
+          flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 12, marginBottom: 6,
+          paddingHorizontal: 11, paddingVertical: 8, borderRadius: 12,
+          backgroundColor: colors.modalBg, borderWidth: 1, borderColor: colors.warn,
+        }
+      ]}>
         <Ionicons name="time-outline" size={14} color={colors.warn} />
         <Text numberOfLines={1} style={{ flex: 1, fontSize: 11.5, color: colors.text }}>
           Antre: {queuedAdmission.text.slice(0, 70)}
         </Text>
-        <Pressable onPress={() => void steerQueuedNow()} style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, backgroundColor: colors.primary }}>
-          <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#fff' }}>Kirim sekarang</Text>
+        <Pressable onPress={() => void steerQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, backgroundColor: colors.primary }, pressed && { opacity: 0.75 }]}>
+          <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.primaryInk }}>Kirim sekarang</Text>
         </Pressable>
-        <Pressable onPress={() => void cancelQueuedNow()} style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.bad }}>
+        <Pressable onPress={() => void cancelQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1, borderColor: colors.bad }, pressed && { opacity: 0.75 }]}>
           <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.bad }}>Batal</Text>
         </Pressable>
       </View>
     ) : null}
-    {showJumpToLatest ? (
-      <Pressable
-        onPress={() => { stickToBottomRef.current = true; setShowJumpToLatest(false); scrollToBottom(true); }}
-        style={{
-          alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 5,
-          marginBottom: 6, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999,
-          backgroundColor: colors.card, borderWidth: 1, borderColor: colors.stroke
-        }}
-      >
-        <Ionicons name="arrow-down" size={13} color={colors.primary} />
-        <Text style={{ fontSize: 11.5, fontWeight: '700', color: colors.primary }}>Pesan terbaru</Text>
-      </Pressable>
+    {slashMatches.length ? (
+      <View style={[styles.slashPalette, webEnterAnim('floatPillEnter', 160)]}>
+        {slashMatches.map((c, idx) => (
+          <Pressable
+            key={c.name}
+            onPress={() => { setPrompt(''); void runSlash(c.name); }}
+            style={({ pressed, hovered }: any) => [
+              styles.slashRow,
+              idx === 0 && { borderTopWidth: 0 },
+              hovered && { backgroundColor: colors.card2 },
+              pressed && { opacity: 0.75 },
+            ]}
+          >
+            <Text style={styles.slashName}>{c.name}</Text>
+            <Text style={styles.slashDesc} numberOfLines={1}>{c.description}</Text>
+          </Pressable>
+        ))}
+      </View>
     ) : null}
-    {slashMatches.length ? <View style={styles.slashPalette}>{slashMatches.map(c => <Pressable key={c.name} onPress={() => { setPrompt(''); void runSlash(c.name); }} style={styles.slashRow}><Text style={styles.slashName}>{c.name}</Text><Text style={styles.slashDesc} numberOfLines={1}>{c.description}</Text></Pressable>)}</View> : null}
     {attachments.length ? (
       <View style={styles.attachmentBar}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attachmentScroll}>
@@ -4092,8 +4551,8 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
               <Ionicons name={att.type === 'image' ? 'image-outline' : 'document-text-outline'} size={15} color={colors.primary} />
               <Text style={styles.attachmentName} numberOfLines={1}>{att.name}</Text>
               <Text style={styles.attachmentSize}>({Math.round(att.size / 1024) || 1} KB)</Text>
-              <Pressable onPress={() => removeAttachment(att.id)} style={styles.attachmentRemove}>
-                <Ionicons name="close" size={13} color={colors.muted} />
+              <Pressable onPress={() => removeAttachment(att.id)} style={({ pressed }: any) => [styles.attachmentRemove, pressed && { opacity: 0.6 }]}>
+                <Ionicons name="close" size={12} color={colors.muted} />
               </Pressable>
             </View>
           ))}
@@ -4103,24 +4562,27 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
     {/* Approval Card (Inline Gatekeeper) */}
     {activeApproval ? (
-      <View style={{
-        zIndex: 10,
-        marginHorizontal: 12,
-        marginBottom: 8,
-        padding: 12,
-        borderRadius: 12,
-        backgroundColor: colors.card,
-        borderWidth: 1.5,
-        borderColor: colors.warn,
-        opacity: respondingControl ? 0.6 : 1,
-        shadowColor: '#000',
-        shadowOpacity: 0.15,
-        shadowRadius: 6,
-        elevation: 3,
-      }}>
+      <View style={[
+        webEnterAnim('floatPillEnter', 180),
+        {
+          zIndex: 10,
+          marginHorizontal: 10,
+          marginBottom: 8,
+          padding: 13,
+          borderRadius: 14,
+          backgroundColor: colors.modalBg,
+          borderWidth: 1.5,
+          borderColor: colors.warn,
+          opacity: respondingControl ? 0.6 : 1,
+          shadowColor: '#000',
+          shadowOpacity: 0.15,
+          shadowRadius: 8,
+          elevation: 4,
+        }
+      ]}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
           <Ionicons name="shield-half-outline" size={18} color={colors.warn} />
-          <Text style={{ fontSize: 13, fontWeight: '700', color: colors.warn, textTransform: 'uppercase', letterSpacing: 0.5 }}>
+          <Text style={{ fontSize: 12, fontWeight: '800', color: colors.warn, textTransform: 'uppercase', letterSpacing: 0.6 }}>
             Approval Required
           </Text>
         </View>
@@ -4129,9 +4591,9 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
         </Text>
         {activeApproval.payload?.command ? (
           <View style={{
-            backgroundColor: isDark ? 'rgba(0,0,0,0.4)' : 'rgba(0,0,0,0.05)',
-            padding: 8,
-            borderRadius: 6,
+            backgroundColor: isDark ? 'rgba(0,0,0,0.35)' : 'rgba(15,23,42,0.04)',
+            padding: 9,
+            borderRadius: 8,
             marginVertical: 6,
             borderLeftWidth: 3,
             borderLeftColor: colors.warn
@@ -4148,17 +4610,17 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
             style={({ pressed }) => [{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 4,
+              gap: 5,
               backgroundColor: colors.primary,
-              paddingHorizontal: 12,
-              paddingVertical: 7,
-              borderRadius: 8
-            }, (pressed || respondingControl) && { opacity: 0.65 }]}
+              paddingHorizontal: 13,
+              paddingVertical: 8,
+              borderRadius: 9
+            }, (pressed || respondingControl) && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}
           >
             {approvalChoicePending === 'once'
-              ? <ActivityIndicator size="small" color="#fff" />
-              : <Ionicons name="checkmark" size={15} color="#fff" />}
-            <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>
+              ? <ActivityIndicator size="small" color={colors.primaryInk} />
+              : <Ionicons name="checkmark" size={15} color={colors.primaryInk} />}
+            <Text style={{ color: colors.primaryInk, fontSize: 12, fontWeight: '700' }}>
               {approvalChoicePending === 'once' ? 'Approving…' : 'Approve Once'}
             </Text>
           </Pressable>
@@ -4168,14 +4630,14 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
             style={({ pressed }) => [{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 4,
-              backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)',
-              paddingHorizontal: 10,
-              paddingVertical: 7,
-              borderRadius: 8,
+              gap: 5,
+              backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)',
+              paddingHorizontal: 11,
+              paddingVertical: 8,
+              borderRadius: 9,
               borderWidth: 1,
               borderColor: colors.stroke
-            }, (pressed || respondingControl) && { opacity: 0.65 }]}
+            }, (pressed || respondingControl) && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}
           >
             {approvalChoicePending === 'session'
               ? <ActivityIndicator size="small" color={colors.text} />
@@ -4190,14 +4652,14 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
             style={({ pressed }) => [{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 4,
-              backgroundColor: 'rgba(239, 68, 68, 0.15)',
+              gap: 5,
+              backgroundColor: 'rgba(239, 68, 68, 0.14)',
               paddingHorizontal: 12,
-              paddingVertical: 7,
-              borderRadius: 8,
+              paddingVertical: 8,
+              borderRadius: 9,
               borderWidth: 1,
               borderColor: colors.bad
-            }, (pressed || respondingControl) && { opacity: 0.65 }]}
+            }, (pressed || respondingControl) && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}
           >
             {approvalChoicePending === 'deny'
               ? <ActivityIndicator size="small" color={colors.bad} />
@@ -4212,19 +4674,22 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
     {/* Approval confirmation flash (optimistic, auto-hides ~3.2s) */}
     {approvalFlash && !activeApproval ? (
-      <View style={{
-        marginHorizontal: 12,
-        marginBottom: 8,
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        borderRadius: 10,
-        backgroundColor: colors.card,
-        borderWidth: 1,
-        borderColor: approvalFlash.choice === 'deny' ? colors.bad : colors.good,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-      }}>
+      <View style={[
+        webEnterAnim('floatPillEnter', 160),
+        {
+          marginHorizontal: 10,
+          marginBottom: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderRadius: 10,
+          backgroundColor: colors.modalBg,
+          borderWidth: 1,
+          borderColor: approvalFlash.choice === 'deny' ? colors.bad : colors.good,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 6,
+        }
+      ]}>
         <Ionicons
           name={approvalFlash.choice === 'deny' ? 'close-circle' : 'checkmark-circle'}
           size={16}
@@ -4238,23 +4703,26 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
 
     {/* Clarify Modal (Interactive Choice/Questionnaire) */}
     {activeClarify ? (
-      <View style={{
-        zIndex: 10,
-        marginHorizontal: 12,
-        marginBottom: 8,
-        padding: 12,
-        borderRadius: 12,
-        backgroundColor: colors.card,
-        borderWidth: 1.5,
-        borderColor: colors.primary,
-        shadowColor: '#000',
-        shadowOpacity: 0.15,
-        shadowRadius: 6,
-        elevation: 3,
-      }}>
+      <View style={[
+        webEnterAnim('floatPillEnter', 180),
+        {
+          zIndex: 10,
+          marginHorizontal: 10,
+          marginBottom: 8,
+          padding: 13,
+          borderRadius: 14,
+          backgroundColor: colors.modalBg,
+          borderWidth: 1.5,
+          borderColor: colors.primary,
+          shadowColor: '#000',
+          shadowOpacity: 0.15,
+          shadowRadius: 8,
+          elevation: 4,
+        }
+      ]}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
           <Ionicons name="help-circle-outline" size={18} color={colors.primary} />
-          <Text style={{ fontSize: 13, fontWeight: '700', color: colors.primary, textTransform: 'uppercase', letterSpacing: 0.5 }}>
+          <Text style={{ fontSize: 12, fontWeight: '800', color: colors.primary, textTransform: 'uppercase', letterSpacing: 0.6 }}>
             Clarification Needed
           </Text>
         </View>
@@ -4276,16 +4744,16 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
                       setClarifySelectedChoices([choice]);
                     }
                   }}
-                  style={{
+                  style={({ pressed }: any) => [{
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 8,
-                    padding: 8,
-                    borderRadius: 8,
+                    padding: 9,
+                    borderRadius: 10,
                     backgroundColor: selected ? (isDark ? 'rgba(59, 130, 246, 0.2)' : 'rgba(59, 130, 246, 0.1)') : (isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
                     borderWidth: 1,
                     borderColor: selected ? colors.primary : colors.stroke
-                  }}
+                  }, pressed && { opacity: 0.78 }]}
                 >
                   <Ionicons
                     name={selected ? (activeClarify.payload?.multi_select ? 'checkbox' : 'radio-button-on') : (activeClarify.payload?.multi_select ? 'square-outline' : 'radio-button-off')}
@@ -4313,10 +4781,10 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
               flex: 1,
               fontSize: 12.5,
               color: colors.text,
-              backgroundColor: isDark ? 'rgba(0,0,0,0.25)' : 'rgba(0,0,0,0.04)',
-              borderRadius: 8,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
+              backgroundColor: colors.inputBg,
+              borderRadius: 9,
+              paddingHorizontal: 11,
+              paddingVertical: 7,
               borderWidth: 1,
               borderColor: colors.stroke
             }}
@@ -4324,143 +4792,178 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
           <Pressable
             disabled={respondingControl}
             onPress={() => void handleClarifySubmit('')}
-            style={{
-              paddingHorizontal: 10,
+            style={({ pressed }: any) => [{
+              paddingHorizontal: 11,
               paddingVertical: 8,
-              borderRadius: 8,
+              borderRadius: 9,
               borderWidth: 1,
               borderColor: colors.stroke,
               backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)',
               alignItems: 'center',
               justifyContent: 'center'
-            }}
+            }, pressed && { opacity: 0.7 }]}
           >
             <Text style={{ color: colors.muted, fontSize: 12, fontWeight: '600' }}>Skip</Text>
           </Pressable>
           <Pressable
             disabled={respondingControl}
             onPress={() => void handleClarifySubmit()}
-            style={{
+            style={({ pressed }: any) => [{
               backgroundColor: colors.primary,
-              paddingHorizontal: 12,
+              paddingHorizontal: 13,
               paddingVertical: 8,
-              borderRadius: 8,
+              borderRadius: 9,
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 4
-            }}
+              gap: 5
+            }, pressed && { opacity: 0.75, transform: [{ scale: 0.97 }] }]}
           >
-            <Ionicons name="send" size={13} color="#fff" />
-            <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Submit</Text>
+            <Ionicons name="send" size={13} color={colors.primaryInk} />
+            <Text style={{ color: colors.primaryInk, fontSize: 12, fontWeight: '700' }}>Submit</Text>
           </Pressable>
         </View>
       </View>
     ) : null}
-
-    <View style={styles.composerControlBar}>
-      {/* Left: Model Selector Pill */}
-      {onModelPress ? (
-        <Pressable onPress={onModelPress} style={styles.composerModelPill}>
-          <Ionicons name="sparkles" size={11} color={colors.primary2} />
-          <Text style={styles.composerModelPillText} numberOfLines={1}>{shortModel}</Text>
-          <Ionicons name="chevron-down" size={10} color={colors.muted} />
-        </Pressable>
-      ) : null}
-
-      <View style={styles.composerControlDivider} />
-
-      {/* Center: Session Context Window */}
-      <View style={styles.sessionMetricsBadge} accessibilityLabel="Session Context Window">
-        <Ionicons name="layers-outline" size={12} color={colors.primary2} />
-        <Text style={styles.sessionMetricsText}>
-          {formatContextTokens(sessionContext.used)}
-          <Text style={{ color: colors.faint }}> / </Text>
-          {formatContextWindow(sessionContext.total || modelInfo?.effective_context_length || 1048576)}
-          {sessionContext.used > 0 ? (
-            <Text style={{ color: colors.faint, fontSize: 9.5 }}>{` (${sessionContext.pct}%)`}</Text>
-          ) : null}
-        </Text>
-      </View>
-
-      {/* Right: STOP button (only appears when active/busy) */}
-      {busy || isThinking ? (
-        <Pressable
-          onPress={async () => {
-            try {
-              if (rpc && activeRuntimeSession) {
-                await rpc.interrupt(activeRuntimeSession);
-              }
-            } catch {}
-            setBusy(false);
-            void syncMessages();
-          }}
-          style={styles.composerStopBtn}
-        >
-          <Ionicons name="stop-circle" size={13} color={colors.bad} />
-          <Text style={styles.composerStopText}>STOP</Text>
-        </Pressable>
-      ) : null}
     </View>
-    <View style={styles.composer}>
-      {Platform.OS === 'web' ? (
-        <input
-          ref={fileInputRef as any}
-          type="file"
-          multiple
-          style={{ display: 'none' }}
-          onChange={handleFileChange}
-        />
-      ) : null}
-      <Pressable onPress={pickFiles} disabled={busy || !connected} style={styles.attachBtn}>
-        <Ionicons name="attach-outline" size={19} color={colors.text} />
-      </Pressable>
-      <TextInput
-        value={prompt}
-        onChangeText={setPrompt}
-        placeholder={attachments.length ? "Add a message..." : (isDesktop ? "Message Hermes… (Enter to send, Shift+Enter for newline)" : "Message Hermes…")}
-        placeholderTextColor={colors.faint}
-        style={styles.composerInput}
-        multiline
-        numberOfLines={1}
-        onKeyPress={Platform.OS === 'web' && isDesktop ? ((e: any) => {
-          const ne = e?.nativeEvent || e;
-          if (ne?.key === 'Enter' && !ne?.shiftKey && !e?.shiftKey && !ne?.isComposing) {
-            e.preventDefault?.();
-            if (connected && (prompt.trim() || attachments.length)) {
-              void submit();
+
+    <View nativeID="cockpit-composer-dock" style={styles.composerDock}>
+      <View>
+      <View style={styles.composerControlBar}>
+        {/* Left: Model Selector */}
+        {onModelPress ? (
+          <Pressable
+            onPress={onModelPress}
+            style={({ pressed, hovered }: any) => [
+              styles.composerModelPill,
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.72 },
+            ]}
+          >
+            <Ionicons name="hardware-chip-outline" size={12} color={colors.muted} />
+            <Text style={styles.composerModelPillText} numberOfLines={1}>{shortModel}</Text>
+            <Ionicons name="chevron-down" size={11} color={colors.faint} />
+          </Pressable>
+        ) : null}
+
+        {/* Right: Session Context Window & Stop */}
+        <View style={{ marginLeft: 'auto', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={styles.sessionMetricsBadge} accessibilityLabel="Session Context Window">
+            <Text style={[styles.sessionMetricsText, TABULAR_NUMS_STYLE]}>
+              {formatContextTokens(sessionContext.used)}
+              <Text style={{ color: colors.faint }}> / </Text>
+              {formatContextWindow(sessionContext.total || modelInfo?.effective_context_length || 1048576)}
+              {sessionContext.used > 0 ? (
+                <Text style={{ color: colors.faint, fontSize: 10 }}>{` · ${sessionContext.pct}%`}</Text>
+              ) : null}
+            </Text>
+          </View>
+
+          {busy || isThinking ? (
+            <Pressable
+              onPress={async () => {
+                try {
+                  if (rpc && activeRuntimeSession) {
+                    await rpc.interrupt(activeRuntimeSession);
+                  }
+                } catch {}
+                setBusy(false);
+                void syncMessages();
+              }}
+              style={({ pressed }: any) => [
+                styles.composerStopBtn,
+                pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
+              ]}
+            >
+              <Ionicons name="stop-circle" size={12} color={colors.bad} />
+              <Text style={styles.composerStopText}>Stop</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+      <View style={styles.composer}>
+        {Platform.OS === 'web' ? (
+          <input
+            ref={fileInputRef as any}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={handleFileChange}
+          />
+        ) : null}
+        <Pressable
+          onPress={pickFiles}
+          disabled={busy || !connected}
+          style={({ pressed, hovered }: any) => [
+            styles.attachBtn,
+            (!connected || busy) && { opacity: 0.45 },
+            hovered && connected && !busy && styles.iconButtonHover,
+            pressed && connected && !busy && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+          ]}
+          accessibilityLabel="Attach file"
+        >
+          <Ionicons name="attach-outline" size={19} color={colors.text} />
+        </Pressable>
+        <TextInput
+          nativeID="cockpit-composer-input"
+          value={prompt}
+          onChangeText={setPrompt}
+          placeholder={attachments.length ? "Add a message…" : "Message Hermes…"}
+          placeholderTextColor={colors.faint}
+          style={styles.composerInput}
+          multiline
+          numberOfLines={1}
+          onKeyPress={Platform.OS === 'web' && isDesktop ? ((e: any) => {
+            const ne = e?.nativeEvent || e;
+            if (ne?.key === 'Enter' && !ne?.shiftKey && !e?.shiftKey && !ne?.isComposing) {
+              e.preventDefault?.();
+              if (connected && (prompt.trim() || attachments.length)) {
+                void submit();
+              }
             }
-          }
-        }) : undefined}
-      />
-      <Pressable
-        onPressIn={handleMicDown}
-        onPressOut={handleMicUp}
-        onPress={handleMicClick}
-        disabled={busy || !connected}
-        hitSlop={{ top: 15, bottom: 15, left: 15, right: 15 }}
-        pressRetentionOffset={{ top: 150, bottom: 150, left: 150, right: 150 }}
-        style={[styles.micBtn, isListening && styles.micBtnActive, (!connected || busy) && { opacity: 0.45 }]}
-        {...(Platform.OS === 'web' ? ({
-          onContextMenu: (e: any) => e.preventDefault(),
-          onPointerDown: handleMicDown,
-          onPointerUp: handleMicUp,
-          onPointerCancel: () => stopListening(),
-        } as any) : {})}
-      >
-        <Ionicons
-          name={isListening ? "mic" : "mic-outline"}
-          size={18}
-          color={isListening ? "#ef4444" : colors.text}
+          }) : undefined}
         />
-      </Pressable>
-      <Pressable
-        onPress={() => void submit()}
-        // Boleh kirim saat busy: gateway memasukkan pesan ke FIFO (status 'queued').
-        disabled={!connected || (!prompt.trim() && !attachments.length)}
-        style={[styles.send, (!connected || (!prompt.trim() && !attachments.length)) && { opacity: 0.45 }]}
-      >
-        <Ionicons name="send" color={colors.text} size={16}/>
-      </Pressable>
+        <Pressable
+          onPressIn={handleMicDown}
+          onPressOut={handleMicUp}
+          onPress={handleMicClick}
+          disabled={busy || !connected}
+          hitSlop={{ top: 15, bottom: 15, left: 15, right: 15 }}
+          pressRetentionOffset={{ top: 150, bottom: 150, left: 150, right: 150 }}
+          style={({ pressed, hovered }: any) => [
+            styles.micBtn,
+            isListening && styles.micBtnActive,
+            (!connected || busy) && { opacity: 0.45 },
+            hovered && connected && !busy && !isListening && styles.iconButtonHover,
+            pressed && connected && !busy && !isListening && { opacity: 0.7 },
+          ]}
+          {...(Platform.OS === 'web' ? ({
+            onContextMenu: (e: any) => e.preventDefault(),
+            onPointerDown: handleMicDown,
+            onPointerUp: handleMicUp,
+            onPointerCancel: () => stopListening(),
+          } as any) : {})}
+          accessibilityLabel="Voice input"
+        >
+          <Ionicons
+            name={isListening ? "mic" : "mic-outline"}
+            size={18}
+            color={isListening ? "#ef4444" : colors.text}
+          />
+        </Pressable>
+        <Pressable
+          onPress={() => void submit()}
+          // Boleh kirim saat busy: gateway memasukkan pesan ke FIFO (status 'queued').
+          disabled={!connected || (!prompt.trim() && !attachments.length)}
+          style={({ pressed }: any) => [
+            styles.send,
+            (!connected || (!prompt.trim() && !attachments.length)) && { opacity: 0.42 },
+            pressed && connected && (prompt.trim() || attachments.length) && { opacity: 0.82, transform: [{ scale: 0.93 }] },
+          ]}
+          accessibilityLabel="Send message"
+        >
+          <Ionicons name="send" color={colors.primaryInk} size={15} />
+        </Pressable>
+      </View>
     </View>
     </View>
     </Animated.View>
@@ -4468,114 +4971,98 @@ function ChatScreen({ rest, rpc, events, setEvents, currentProfileName, onProfil
       <Animated.View style={[styles.drawerScrim, { opacity: scrimOpacity }]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={() => closeDrawer()} />
       </Animated.View>
-      <Animated.View style={[styles.drawer, { transform: [{ translateX: drawerTranslateX }] }]}>
+      <Animated.View nativeID="cockpit-drawer" style={[styles.drawer, { transform: [{ translateX: drawerTranslateX }] }]}>
         <View style={styles.rowBetween}>
-          <Text style={styles.sectionTitle}>Chat</Text>
-          <Pressable onPress={() => closeDrawer()} style={styles.iconButton}>
-            <Ionicons name="close-outline" size={24} color={colors.text} />
+          <Text style={styles.sectionTitle}>Sessions</Text>
+          <Pressable
+            onPress={() => closeDrawer()}
+            style={({ pressed, hovered }: any) => [
+              styles.iconButton,
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+            ]}
+          >
+            <Ionicons name="close-outline" size={20} color={colors.text} />
           </Pressable>
         </View>
-        <Button text="New chat" icon="add-outline" onPress={() => closeDrawer(() => { void newSession(); })} />
-        <View style={styles.drawerFilterRow}>
-          <Pressable onPress={() => { setDrawerMode('chats'); void syncRunningSessions(); loadSessions(true, 0, 'chats').catch(e => setErr(e.message)); }} style={[styles.drawerFilterPill, drawerMode === 'chats' && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>Chat</Text></Pressable>
-          <Pressable onPress={() => { setDrawerMode('cron'); void syncRunningSessions(); loadSessions(true, 0, 'cron').catch(e => setErr(e.message)); }} style={[styles.drawerFilterPill, drawerMode === 'cron' && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>Cron</Text></Pressable>
-        </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1, borderColor: colors.stroke, backgroundColor: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)' }}>
-          <Ionicons name="search-outline" size={14} color={colors.muted} />
-          <TextInput
-            value={drawerQuery}
-            onChangeText={setDrawerQuery}
-            placeholder={drawerMode === 'cron' ? 'Cari cron…' : 'Cari sesi…'}
-            placeholderTextColor={colors.faint}
-            style={{ flex: 1, paddingVertical: 7, fontSize: 12, color: colors.text }}
-          />
-          {drawerQuery ? (
-            <Pressable onPress={() => setDrawerQuery('')} hitSlop={8}>
-              <Ionicons name="close-circle" size={14} color={colors.muted} />
-            </Pressable>
-          ) : null}
-        </View>
-        {loadingSessions && drawerSessions.length === 0 ? <LoadingBlock label="Loading sessions…" compact /> : <ScrollView contentContainerStyle={{ gap: 8, paddingBottom: 26 }} onScroll={(event) => { if (isNearScrollEnd(event)) loadSessions(false).catch(e => setErr(e.message)); }} scrollEventThrottle={240}>{drawerSessions.map(s => {
-          const sid = sessionId(s);
-          const isRunning = isSessionRunning(sid);
-          return (
-            <View key={sid} style={[styles.drawerItem, activeSession === sid && styles.selected]}>
-              <Pressable style={{ flex: 1 }} onPress={() => { closeDrawer(); void openSession(sid); }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  {isRunning ? (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3.5, backgroundColor: isDark ? 'rgba(34,197,94,0.18)' : 'rgba(22,163,74,0.12)', paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 99 }}>
-                      <View style={{ width: 5, height: 5, borderRadius: 99, backgroundColor: '#22c55e' }} />
-                      <Text style={{ fontSize: 8.5, fontWeight: '800', color: isDark ? '#4ade80' : '#16a34a', letterSpacing: 0.3 }}>RUNNING</Text>
-                    </View>
-                  ) : null}
-                  <Text style={[styles.listTitle, { flex: 1 }]} numberOfLines={1}>{titleOf(s)}</Text>
-                </View>
-                <Text style={styles.listSub}>{shortId(sid)} · {safeText(s.message_count ?? 0)} messages</Text>
-              </Pressable>
-              <Pressable onPress={() => openRename(sid, titleOf(s))} style={styles.drawerRenameBtn}>
-                <Ionicons name="create-outline" size={16} color={colors.muted} />
-              </Pressable>
-            </View>
-          );
-        })}{loadingMoreSessions ? <LoadingBlock label="Loading more…" compact /> : sessionsHasMore ? <Text style={styles.mutedCenter}>Scroll to latest</Text> : null}</ScrollView>}
+        {renderSessionBrowser(true)}
       </Animated.View>
     </Modal>
 
-    <Modal visible={!!infoModal} transparent animationType="fade" onRequestClose={() => setInfoModal(null)}>
-      <Pressable style={styles.drawerScrim} onPress={() => setInfoModal(null)} />
-      <View style={styles.renameModal}>
-        <Text style={styles.sectionTitle}>{infoModal?.title}</Text>
-        <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ paddingBottom: 6 }}>
-          <Text style={styles.text} selectable>{infoModal?.body || ''}</Text>
-        </ScrollView>
-        <Button text="Close" secondary onPress={() => setInfoModal(null)} />
-      </View>
-    </Modal>
-
-    <Modal visible={!!deleteTarget} transparent animationType="fade" onRequestClose={() => setDeleteTarget(null)}>
-      <Pressable style={styles.drawerScrim} onPress={() => setDeleteTarget(null)} />
-      <View style={styles.renameModal}>
-        <Text style={styles.sectionTitle}>Delete chat?</Text>
-        <Text style={styles.muted}>“{deleteTarget?.title}” akan dihapus permanen dari Hermes. Tindakan ini nggak bisa dibatalkan.</Text>
-        <View style={styles.row}>
-          <Button text="Cancel" secondary onPress={() => setDeleteTarget(null)} />
-          <Button text={deleting ? 'Menghapus…' : 'Delete'} icon="trash-outline" onPress={() => void confirmDelete()} />
+    <Modal visible={!!infoModal} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setInfoModal(null)}>
+      <View style={styles.modalCenterWrap}>
+        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setInfoModal(null)} />
+        </Animated.View>
+        <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
+          <Text style={styles.sectionTitle}>{infoModal?.title}</Text>
+          <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ paddingBottom: 6 }}>
+            <Text style={styles.text} selectable>{infoModal?.body || ''}</Text>
+          </ScrollView>
+          <Button text="Close" secondary onPress={() => setInfoModal(null)} />
         </View>
       </View>
     </Modal>
 
-    <Modal visible={!!renameTarget} transparent animationType="fade" onRequestClose={() => setRenameTarget(null)}>
-      <Pressable style={styles.drawerScrim} onPress={() => setRenameTarget(null)} />
-      <View style={styles.renameModal}>
-        <Text style={styles.sectionTitle}>Edit</Text>
-        <Text style={styles.muted}>Rename this session or delete the conversation.</Text>
-        <TextInput
-          value={renameValue}
-          onChangeText={setRenameValue}
-          placeholder="Chat title"
-          placeholderTextColor={colors.faint}
-          style={styles.renameInput}
-          autoFocus
-          returnKeyType="done"
-          onSubmitEditing={() => void submitRename()}
-        />
-        <View style={styles.rowBetween}>
+    <Modal visible={!!deleteTarget} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setDeleteTarget(null)}>
+      <View style={styles.modalCenterWrap}>
+        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setDeleteTarget(null)} />
+        </Animated.View>
+        <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
+          <Text style={styles.sectionTitle}>Delete chat?</Text>
+          <Text style={styles.muted}>“{deleteTarget?.title}” akan dihapus permanen dari Hermes. Tindakan ini nggak bisa dibatalkan.</Text>
           <View style={styles.row}>
-            <Button text="Cancel" secondary onPress={() => setRenameTarget(null)} />
-            <Button text={renaming ? 'Menyimpan…' : 'Save'} icon="checkmark-outline" onPress={() => void submitRename()} />
+            <Button text="Cancel" secondary onPress={() => setDeleteTarget(null)} />
+            <Pressable
+              disabled={deleting}
+              onPress={() => void confirmDelete()}
+              style={({ pressed }: any) => [styles.deleteDangerBtn, deleting && { opacity: 0.5 }, pressed && { opacity: 0.72, transform: [{ scale: 0.97 }] }]}
+            >
+              <Ionicons name="trash-outline" size={16} color={colors.bad} />
+              <Text style={styles.deleteDangerText}>{deleting ? 'Menghapus…' : 'Delete'}</Text>
+            </Pressable>
           </View>
-          <Pressable
-            onPress={() => {
-              if (renameTarget) {
-                setDeleteTarget(renameTarget);
-                setRenameTarget(null);
-              }
-            }}
-            style={styles.deleteDangerBtn}
-          >
-            <Ionicons name="trash-outline" size={16} color={colors.bad} />
-            <Text style={styles.deleteDangerText}>Delete</Text>
-          </Pressable>
+        </View>
+      </View>
+    </Modal>
+
+    <Modal visible={!!renameTarget} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setRenameTarget(null)}>
+      <View style={styles.modalCenterWrap}>
+        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setRenameTarget(null)} />
+        </Animated.View>
+        <View style={[styles.renameModal, webEnterAnim('modalFadeIn', 200)]}>
+          <Text style={styles.sectionTitle}>Edit</Text>
+          <Text style={styles.muted}>Rename this session or delete the conversation.</Text>
+          <TextInput
+            value={renameValue}
+            onChangeText={setRenameValue}
+            placeholder="Chat title"
+            placeholderTextColor={colors.faint}
+            style={styles.renameInput}
+            autoFocus
+            returnKeyType="done"
+            onSubmitEditing={() => void submitRename()}
+          />
+          <View style={styles.rowBetween}>
+            <View style={styles.row}>
+              <Button text="Cancel" secondary onPress={() => setRenameTarget(null)} />
+              <Button text={renaming ? 'Menyimpan…' : 'Save'} icon="checkmark-outline" onPress={() => void submitRename()} />
+            </View>
+            <Pressable
+              onPress={() => {
+                if (renameTarget) {
+                  setDeleteTarget(renameTarget);
+                  setRenameTarget(null);
+                }
+              }}
+              style={({ pressed }: any) => [styles.deleteDangerBtn, pressed && { opacity: 0.7, transform: [{ scale: 0.97 }] }]}
+            >
+              <Ionicons name="trash-outline" size={16} color={colors.bad} />
+              <Text style={styles.deleteDangerText}>Delete</Text>
+            </Pressable>
+          </View>
         </View>
       </View>
     </Modal>
@@ -4642,10 +5129,17 @@ function ThinkingProcessCard({
 
   if (!expanded) {
     return (
-      <Pressable onPress={() => setExpanded(true)} style={styles.thinkingPillCollapsed}>
+      <Pressable
+        onPress={() => setExpanded(true)}
+        style={({ pressed, hovered }: any) => [
+          styles.thinkingPillCollapsed,
+          hovered && { borderColor: colors.strokeStrong },
+          pressed && { opacity: 0.72, transform: [{ scale: 0.98 }] },
+        ]}
+      >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-          <Text style={{ fontSize: 12 }}>🧠</Text>
-          <Text style={styles.thinkingPillText}>
+          <Ionicons name="ellipse" size={6} color={colors.primary2} />
+          <Text style={[styles.thinkingPillText, TABULAR_NUMS_STYLE]}>
             Thought for {formatThoughtDuration(seconds)}
             {reasoningLines.length ? ` · ${reasoningLines.length} steps` : ''}
           </Text>
@@ -4657,11 +5151,14 @@ function ThinkingProcessCard({
 
   return (
     <Animated.View style={[styles.thinkingCard, { opacity: enterAnim }]}>
-      <Pressable onPress={() => setExpanded(false)} style={styles.thinkingHeaderRow}>
+      <Pressable
+        onPress={() => setExpanded(false)}
+        style={({ pressed }: any) => [styles.thinkingHeaderRow, pressed && { opacity: 0.7 }]}
+      >
         <View style={styles.thinkingHeaderLeft}>
           <ActivityIndicator size="small" color={colors.primary} />
           <Text style={styles.thinkingTitle}>Thinking</Text>
-          <Text style={styles.thinkingTimer}>{formatThoughtDuration(seconds)}</Text>
+          <Text style={[styles.thinkingTimer, TABULAR_NUMS_STYLE]}>{formatThoughtDuration(seconds)}</Text>
         </View>
         <Ionicons name="chevron-up" size={14} color={colors.muted} />
       </Pressable>
@@ -4750,18 +5247,25 @@ const FinishedThinkingAccordion = memo(function FinishedThinkingAccordion({
   const durationStr = duration && duration > 0 ? `Thought for ${formatThoughtDuration(duration)}` : 'Thought process';
 
   return (
-    <View style={{ marginVertical: 3 }}>
-      <Pressable onPress={() => setOpen(prev => !prev)} style={styles.thinkingPillCollapsed}>
+    <View style={{ marginVertical: 2 }}>
+      <Pressable
+        onPress={() => setOpen(prev => !prev)}
+        style={({ pressed, hovered }: any) => [
+          styles.thinkingPillCollapsed,
+          hovered && { borderColor: colors.strokeStrong },
+          pressed && { opacity: 0.72, transform: [{ scale: 0.98 }] },
+        ]}
+      >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-          <Text style={{ fontSize: 12 }}>🧠</Text>
-          <Text style={styles.thinkingPillText}>
+          <Ionicons name="ellipse" size={6} color={colors.primary2} />
+          <Text style={[styles.thinkingPillText, TABULAR_NUMS_STYLE]}>
             {durationStr} · {lines.length} steps
           </Text>
         </View>
         <Ionicons name={open ? "chevron-up" : "chevron-down"} size={13} color={colors.primary2} />
       </Pressable>
       {open ? (
-        <View style={[styles.thinkingCard, { marginTop: 4, width: '100%', maxWidth: '100%' }]}>
+        <View style={[styles.thinkingCard, webEnterAnim('searchBarEnter', 160), { marginTop: 4, width: '100%', maxWidth: '100%' }]}>
           <ScrollView nestedScrollEnabled style={styles.thinkingStreamBox} contentContainerStyle={{ gap: 4 }}>
             {hidden > 0 ? (
               <Text style={{ color: colors.muted, fontSize: 10, fontWeight: '600', marginBottom: 2 }}>
@@ -4805,6 +5309,7 @@ const MessageBubble = memo(function MessageBubble({
   onRetry?: (text: string) => void;
 }) {
   const { colors, styles, isDark } = useTheme();
+  const [copiedMsg, setCopiedMsg] = useState(false);
   const isUser = message.role === 'user';
   const isSystem = message.role === 'system';
   const isReview = isSystem && (message.text.includes('Self-improvement') || message.text.includes('💾'));
@@ -4812,6 +5317,16 @@ const MessageBubble = memo(function MessageBubble({
   const textParts = parts.filter(p => p.kind === 'text') as Extract<MessagePart, { kind: 'text' }>[];
   const toolParts = parts.filter(p => p.kind !== 'text') as NonTextPart[];
   const allToolParts = [...extraToolParts, ...toolParts];
+  const copyableText = textParts.map(p => p.text).join('\n\n').trim();
+
+  const handleCopyMessage = async () => {
+    if (!copyableText) return;
+    try {
+      await Clipboard.setStringAsync(copyableText);
+      setCopiedMsg(true);
+      setTimeout(() => setCopiedMsg(false), 1800);
+    } catch {}
+  };
 
   const enterAnim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -4868,9 +5383,28 @@ const MessageBubble = memo(function MessageBubble({
         }
       ]}>
         {!isUser ? (
-          <Text style={[styles.bubbleRole, isSystem && { color: colors.primary2 }]}>
-            {isReview ? '💾 SELF-IMPROVEMENT REVIEW' : (isSystem ? 'SYSTEM NOTICE' : 'HERMES AGENT')}
-          </Text>
+          <View style={styles.bubbleRoleRow}>
+            <Text style={[styles.bubbleRole, isSystem && { color: colors.primary2 }]}>
+              {isReview ? '💾 SELF-IMPROVEMENT REVIEW' : (isSystem ? 'SYSTEM NOTICE' : 'HERMES AGENT')}
+            </Text>
+            {copyableText && !isStreaming ? (
+              <Pressable
+                onPress={() => void handleCopyMessage()}
+                hitSlop={8}
+                style={({ pressed, hovered }: any) => [
+                  { padding: 3, borderRadius: 6, opacity: copiedMsg ? 1 : (hovered ? 0.9 : 0.45) },
+                  pressed && { opacity: 0.75, transform: [{ scale: 0.92 }] },
+                ]}
+                accessibilityLabel="Copy message"
+              >
+                <Ionicons
+                  name={copiedMsg ? 'checkmark-outline' : 'copy-outline'}
+                  size={13}
+                  color={copiedMsg ? colors.good : colors.muted}
+                />
+              </Pressable>
+            ) : null}
+          </View>
         ) : null}
         {!isUser && message.reasoning ? (
           <FinishedThinkingAccordion reasoning={message.reasoning} duration={duration} />
@@ -5049,6 +5583,36 @@ function ToolCallCard({ part }: { part: NonTextPart }) {
 
 let cachedDeliveredPulse: PulseItem[] = [];
 
+function SubScreenBackBar({ onBack, label = 'Back to Settings' }: { onBack?: () => void; label?: string }) {
+  const { colors, styles } = useTheme();
+  if (!onBack) return null;
+  return (
+    <Pressable
+      onPress={onBack}
+      style={({ pressed, hovered }: any) => [
+        {
+          alignSelf: 'flex-start',
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 6,
+          paddingHorizontal: 11,
+          paddingVertical: 6,
+          borderRadius: 999,
+          backgroundColor: colors.pillBg,
+          borderWidth: 1,
+          borderColor: colors.stroke,
+          marginBottom: 2,
+        },
+        hovered && styles.iconButtonHover,
+        pressed && { opacity: 0.72, transform: [{ scale: 0.97 }] },
+      ]}
+    >
+      <Ionicons name="arrow-back" size={15} color={colors.primary} />
+      <Text style={{ fontSize: 12, fontWeight: '700', color: colors.primary }}>{label}</Text>
+    </Pressable>
+  );
+}
+
 function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setActiveRuntimeSession, setMessages, setTab, setOpsScreen, onBack }: any) {
   const { colors, styles } = useTheme();
   const [delivered, setDelivered] = useState<PulseItem[]>(() => cachedDeliveredPulse);
@@ -5129,8 +5693,8 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
   const shown = delivered;
   const renderActions = (item: PulseItem) => (
     <>
-      <Button text="Baca" icon="reader-outline" secondary onPress={() => setSelected(item)} />
-      <Button text="Buka chat" icon="chatbubble-outline" secondary onPress={() => openChat(item)} />
+      <Button text="Read" icon="reader-outline" secondary onPress={() => setSelected(item)} />
+      <Button text="Open chat" icon="chatbubble-outline" secondary onPress={() => openChat(item)} />
     </>
   );
   const renderItem = (item: PulseItem) => <Card key={item.id}>
@@ -5142,31 +5706,49 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
   </Card>;
   return <>
     <ScrollView contentContainerStyle={styles.screen} onScroll={(event) => { if (isNearScrollEnd(event)) loadPulse(false).catch(e => setErr(e.message)); }} scrollEventThrottle={240}>
-      {onBack ? (
-        <Pressable onPress={onBack} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 2 }}>
-          <Ionicons name="arrow-back" size={18} color={colors.primary} />
-          <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.primary }}>Back to Settings</Text>
-        </Pressable>
-      ) : null}
+      <SubScreenBackBar onBack={onBack} />
       <Card>
         <View style={styles.rowBetween}>
-          <Text style={styles.sectionTitle}>Riwayat Aktivitas</Text>
-          {delivered.length ? <Text style={styles.listSub}>{delivered.length} item</Text> : null}
+          <Text style={styles.sectionTitle}>Activity history</Text>
+          {delivered.length ? <Text style={styles.listSub}>{delivered.length}</Text> : null}
         </View>
-        <Text style={styles.muted}>
-          Brief otomasi & hasil run yang sudah selesai. Persetujuan dan pertanyaan Hermes
-          muncul langsung di layar chat.
-        </Text>
+        <Text style={styles.muted}>Completed runs and automation briefs.</Text>
         {err ? <Text style={styles.error}>{err}</Text> : null}
       </Card>
       {loading && !shown.length
-        ? <LoadingBlock label="Memuat riwayat…" />
+        ? <LoadingBlock label="Loading history…" />
         : shown.length
           ? shown.map(renderItem)
-          : <Empty title="Belum ada riwayat" body="Brief otomasi dan hasil run yang selesai akan muncul di sini." />}
-      {loadingMore ? <LoadingBlock label="Memuat lagi…" /> : hasMore && shown.length ? <Text style={styles.mutedCenter}>Geser untuk memuat lebih banyak</Text> : null}
+          : <Empty title="No activity yet" body="Completed briefs and scheduled runs will appear here." />}
+      {loadingMore ? <LoadingBlock label="Loading more…" /> : hasMore && shown.length ? <Text style={styles.mutedCenter}>Scroll to load more</Text> : null}
     </ScrollView>
-    <Modal visible={!!selected} transparent animationType="slide" onRequestClose={() => setSelected(null)}><Pressable style={styles.drawerScrim} onPress={() => setSelected(null)} /><View style={styles.briefModal}><View style={styles.rowBetween}><Text style={styles.sectionTitle} numberOfLines={2}>{selected?.title}</Text><Pressable onPress={() => setSelected(null)} style={styles.iconButton}><Ionicons name="close-outline" size={24} color={colors.text} /></Pressable></View><Text style={styles.listSub}>{selected?.meta}</Text><ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 18 }}><Text style={styles.text}>{selected?.text}</Text></ScrollView>{selected?.sourceId ? <Button text="Continue in chat" icon="chatbubble-outline" onPress={() => openChat(selected)} /> : null}</View></Modal>
+    <Modal visible={!!selected} transparent animationType={Platform.OS === 'web' ? 'none' : 'fade'} onRequestClose={() => setSelected(null)}>
+      <View style={styles.modalCenterWrap}>
+        <Animated.View style={[styles.drawerScrim, webEnterAnim('scrimFadeIn', 180)]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setSelected(null)} />
+        </Animated.View>
+        <View style={[styles.briefModal, webEnterAnim('modalFadeIn', 200)]}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.sectionTitle, { flex: 1 }]} numberOfLines={2}>{selected?.title}</Text>
+            <Pressable
+              onPress={() => setSelected(null)}
+              style={({ pressed, hovered }: any) => [
+                styles.iconButton,
+                hovered && styles.iconButtonHover,
+                pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
+              ]}
+            >
+              <Ionicons name="close-outline" size={20} color={colors.text} />
+            </Pressable>
+          </View>
+          <Text style={styles.listSub}>{selected?.meta}</Text>
+          <ScrollView contentContainerStyle={{ gap: 12, paddingBottom: 12 }}>
+            <Text style={styles.text} selectable>{selected?.text}</Text>
+          </ScrollView>
+          {selected?.sourceId ? <Button text="Continue in chat" icon="chatbubble-outline" onPress={() => openChat(selected)} /> : null}
+        </View>
+      </View>
+    </Modal>
   </>;
 }
 
@@ -5245,12 +5827,7 @@ function ArtifactsScreen({ rest, onBack }: { rest: HermesRestClient | null; onBa
   useEffect(()=>{ loadPage(true).catch(e=>setErr(e.message)); }, [rest]);
   return (
     <ScrollView contentContainerStyle={styles.screen} onScroll={(event) => { if (isNearScrollEnd(event)) loadPage(false).catch(e=>setErr(e.message)); }} scrollEventThrottle={240}>
-      {onBack ? (
-        <Pressable onPress={onBack} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 2 }}>
-          <Ionicons name="arrow-back" size={18} color={colors.primary} />
-          <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.primary }}>Back to Settings</Text>
-        </Pressable>
-      ) : null}
+      <SubScreenBackBar onBack={onBack} />
       <Card>
         <Text style={styles.sectionTitle}>Artifacts & Media</Text>
         <Text style={styles.muted}>Files, links, images, and documents produced during the session.</Text>
@@ -5427,50 +6004,31 @@ function LogsScreen({ rest }: any) {
     <ScrollView contentContainerStyle={styles.screen}>
       <Card>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
-            <Text style={styles.sectionTitle}>Agent Log</Text>
-            {live ? (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: isDark ? 'rgba(34,197,94,0.15)' : 'rgba(22,163,74,0.1)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 99 }}>
-                <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#22c55e' }} />
-                <Text style={{ fontSize: 9.5, fontWeight: '800', color: isDark ? '#4ade80' : '#16a34a' }}>LIVE</Text>
-              </View>
-            ) : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: isDark ? 'rgba(148,163,184,0.15)' : 'rgba(148,163,184,0.1)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 99 }}>
-                <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.muted }} />
-                <Text style={{ fontSize: 9.5, fontWeight: '800', color: colors.muted }}>PAUSED</Text>
-              </View>
-            )}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text style={styles.sectionTitle}>Agent log</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: live ? colors.good : colors.faint }} />
+              <Text style={{ fontSize: 11, fontWeight: '500', color: colors.muted }}>{live ? 'Live' : 'Paused'}</Text>
+            </View>
           </View>
 
           <Pressable
             onPress={() => setLive(prev => !prev)}
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 7,
-              paddingVertical: 5,
-              paddingHorizontal: 9,
-              borderRadius: radius.md,
-              backgroundColor: colors.card2,
-              borderWidth: 1,
-              borderColor: live ? colors.primary2 : colors.stroke,
-            }}
+            style={({ pressed }: any) => [{ flexDirection: 'row', alignItems: 'center', gap: 8 }, pressed && { opacity: 0.75 }]}
           >
-            <Text style={{ fontSize: 11, fontWeight: '800', color: live ? colors.primary : colors.muted }}>
-              Live Tail
-            </Text>
+            <Text style={{ fontSize: 12, fontWeight: '500', color: colors.muted }}>Tail</Text>
             <View style={[styles.toggle, live && styles.toggleOn]}>
               <View style={[styles.knob, live && styles.knobOn]} />
             </View>
           </Pressable>
         </View>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
           <View style={{ flexDirection: 'row', gap: 8 }}>
             <Button text="Refresh" secondary icon="refresh-outline" onPress={() => void load()} />
             <Button text="Copy" secondary icon="copy-outline" onPress={() => void copy()} />
           </View>
-          <Text style={styles.listSub}>{lines.length} lines</Text>
+          <Text style={[styles.listSub, TABULAR_NUMS_STYLE]}>{lines.length} lines</Text>
         </View>
 
         {notice ? <Text style={styles.success}>{notice}</Text> : null}
@@ -5478,7 +6036,7 @@ function LogsScreen({ rest }: any) {
       </Card>
 
       {loading && !lines.length ? (
-        <LoadingBlock label="Membaca log…" />
+        <LoadingBlock label="Loading logs…" />
       ) : (
         <Card>
           <Text style={styles.logText} selectable>{lines.join('') || 'Belum ada log.'}</Text>
@@ -5497,10 +6055,10 @@ function OpsHubScreen({ setOpsScreen }: { setOpsScreen: (screen: OpsScreen) => v
     { id: 'logs', title: 'Log', sub: 'Pantau log agen Hermes', icon: 'document-text-outline' }
   ];
   return <ScrollView contentContainerStyle={styles.screen}>
-    {rows.map(row => <Pressable key={row.id} onPress={() => setOpsScreen(row.id)} style={styles.opsRow}>
+    {rows.map(row => <Pressable key={row.id} onPress={() => setOpsScreen(row.id)} style={({ pressed, hovered }: any) => [styles.opsRow, hovered && { borderColor: colors.strokeStrong }, pressed && { opacity: 0.75, transform: [{ scale: 0.99 }] }]}>
       <View style={styles.opsIcon}><Ionicons name={row.icon} size={21} color={colors.primary2} /></View>
       <View style={{ flex: 1 }}><Text style={styles.listTitle}>{row.title}</Text><Text style={styles.listSub}>{row.sub}</Text></View>
-      <Ionicons name="chevron-forward" size={20} color={colors.muted} />
+      <Ionicons name="chevron-forward" size={18} color={colors.muted} />
     </Pressable>)}
   </ScrollView>;
 }
@@ -5512,12 +6070,7 @@ function SkillsScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?
   useEffect(()=>{ load().catch(e=>setErr(e.message)); },[rest]);
   const filtered=skills.filter(s=>`${s.name} ${s.description||''}`.toLowerCase().includes(query.toLowerCase()));
   return <ScrollView contentContainerStyle={styles.screen}>
-    {onBack ? (
-      <Pressable onPress={onBack} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 2 }}>
-        <Ionicons name="arrow-back" size={18} color={colors.primary} />
-        <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.primary }}>Back to Settings</Text>
-      </Pressable>
-    ) : null}
+    <SubScreenBackBar onBack={onBack} />
     <Card><Text style={styles.sectionTitle}>Skills + tools</Text><Input value={query} onChangeText={setQuery} placeholder="Search skills…" />{err?<Text style={styles.error}>{err}</Text>:null}</Card>{loading ? <LoadingBlock label="Loading skills…" /> : <><Card><Text style={styles.sectionTitle}>Toolsets</Text>{tools.map(t=><ToggleRow key={t.name} title={safeText(t.name)} sub={`${safeText(t.tools?.length||0)} tools · ${safeText(t.provider||'default')}`} on={!!t.enabled} onPress={async()=>{ try { await rest?.toggleToolset(t.name,!t.enabled); await load(); } catch(e:any){ setErr(e.message); } }} />)}</Card><Card><Text style={styles.sectionTitle}>Skills</Text>{filtered.map(s=><ToggleRow key={s.name} title={safeText(s.name)} sub={safeText(s.description||s.category||'')} on={!!s.enabled} onPress={async()=>{ try { await rest?.toggleSkill(s.name,!s.enabled); await load(); } catch(e:any){ setErr(e.message); } }} />)}</Card></>}</ScrollView>;
 }
 
@@ -5554,12 +6107,7 @@ function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: (
   });
   const visibleCatalog = filteredCatalog.slice(0, catalogLimit);
   return <ScrollView contentContainerStyle={styles.screen}>
-    {onBack ? (
-      <Pressable onPress={onBack} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 2 }}>
-        <Ionicons name="arrow-back" size={18} color={colors.primary} />
-        <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.primary }}>Back to Settings</Text>
-      </Pressable>
-    ) : null}
+    <SubScreenBackBar onBack={onBack} />
     {loading ? <LoadingBlock label="Loading MCP…" /> : <>
       <Card><View style={styles.rowBetween}><Text style={styles.sectionTitle}>Server</Text><Text style={styles.listSub}>{servers.length} terpasang</Text></View>{err?<Text style={styles.error}>{err}</Text>:null}{notice?<Text style={notice.includes('failed')?styles.error:styles.success}>{notice}</Text>:null}{servers.length===0?<Text style={styles.muted}>No MCP servers installed yet.</Text>:servers.map(s=><View key={s.name} style={styles.compactListItem}><Pressable onPress={()=>setExpanded(expanded===s.name?'':s.name)} style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(s.name)}</Text><Text style={styles.listSub} numberOfLines={1}>{serverSub(s)}</Text></View><View style={[styles.statusDot, s.enabled===false && styles.statusDotOff]} /><Ionicons name="chevron-forward" size={18} color={colors.muted} /></Pressable>{expanded===s.name?<View style={styles.detailsPanel}>{s.env&&Object.keys(s.env).length?<Text style={styles.muted}>env: {Object.keys(s.env).join(', ')}</Text>:null}<View style={styles.row}><Button text="Tes" secondary icon="flash-outline" onPress={()=>void test(s.name)}/><Button text={s.enabled===false?'Enable':'Disable'} secondary icon="power-outline" onPress={async()=>{await rest?.setMcpEnabled(s.name,s.enabled===false); await load();}}/><Button text="Delete" secondary icon="trash-outline" onPress={()=>remove(s.name)}/></View></View>:null}</View>)}</Card>
       <Card><Text style={styles.sectionTitle}>Tambah server</Text><Label text="Name"/><Input value={name} onChangeText={setName} placeholder="filesystem"/><View style={styles.row}><Button text="HTTP" secondary={transport!=='http'} icon="globe-outline" onPress={()=>setTransport('http')}/><Button text="Stdio" secondary={transport!=='stdio'} icon="terminal-outline" onPress={()=>setTransport('stdio')}/></View>{transport==='http'?<><Label text="URL"/><Input value={url} onChangeText={setUrl} placeholder="https://example.com/mcp" autoCapitalize="none"/></>:<><Label text="Command"/><Input value={command} onChangeText={setCommand} placeholder="npx" autoCapitalize="none"/><Label text="Args"/><Input value={args} onChangeText={setArgs} placeholder="-y @modelcontextprotocol/server-filesystem" autoCapitalize="none"/></>}<Label text="Auth header/value (optional)"/><Input value={auth} onChangeText={setAuth} placeholder="Bearer ..." autoCapitalize="none" secureTextEntry/><Label text="Env JSON"/><Input value={env} onChangeText={setEnv} multiline/><Button text="Tambah server" icon="add-outline" onPress={create}/></Card>
@@ -5704,12 +6252,7 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     }
   };
   return <ScrollView contentContainerStyle={styles.screen}>
-    {onBack ? (
-      <Pressable onPress={onBack} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 2 }}>
-        <Ionicons name="arrow-back" size={18} color={colors.primary} />
-        <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.primary }}>Back to Settings</Text>
-      </Pressable>
-    ) : null}
+    <SubScreenBackBar onBack={onBack} />
     <Card>
       <View style={styles.rowBetween}>
         <Text style={styles.sectionTitle}>Cron Schedule</Text>
@@ -5773,6 +6316,46 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
   </ScrollView>;
 }
 
+function QuotaProgressLine({
+  label,
+  resetText,
+  pct,
+}: {
+  label: string;
+  resetText?: string | null;
+  pct: number;
+}) {
+  const { colors, styles } = useTheme();
+  const safePct = Number.isFinite(pct) ? pct : 100;
+  const barColor = safePct < 20 ? colors.bad : safePct < 50 ? colors.warn : colors.good;
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+      <View style={{ width: 110, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        <Text style={{ fontSize: 10.5, color: colors.muted, fontWeight: '600' }}>{label}</Text>
+        {resetText ? (
+          <Text style={[{ fontSize: 9.5, color: colors.primary2 }, TABULAR_NUMS_STYLE]} numberOfLines={1}>
+            · {resetText}
+          </Text>
+        ) : null}
+      </View>
+      <View style={[styles.hostProgressTrack, { flex: 1, height: 3.5, marginTop: 0 }]}>
+        <View
+          style={[
+            styles.hostProgressFill,
+            {
+              width: `${Math.min(100, Math.max(3, safePct))}%`,
+              backgroundColor: barColor,
+            },
+          ]}
+        />
+      </View>
+      <Text style={[{ fontSize: 10.5, fontWeight: '700', color: colors.text, width: 36, textAlign: 'right' }, TABULAR_NUMS_STYLE]}>
+        {safePct}%
+      </Text>
+    </View>
+  );
+}
+
 function SettingsScreen({
   rest,
   profile,
@@ -5786,7 +6369,7 @@ function SettingsScreen({
   onOpenSubScreen: (sub: SettingsSubScreen) => void;
   onDisconnect?: () => void;
 }) {
-  const { colors, styles } = useTheme();
+  const { colors, styles, isDark } = useTheme();
   const [stats, setStats] = useState<any>(null);
   const [loadingStats, setLoadingStats] = useState(false);
   const [router9Stats, setRouter9Stats] = useState<any>(null);
@@ -5849,61 +6432,172 @@ function SettingsScreen({
   const uptimeMins = Math.floor((uptimeSec % 3600) / 60);
   const uptimeStr = uptimeHours > 0 ? `${uptimeHours}h ${uptimeMins}m` : `${uptimeMins}m`;
 
+  const tonalSurface = isDark ? 'rgba(255, 255, 255, 0.035)' : 'rgba(15, 23, 42, 0.03)';
+  const hairlineSep = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(15, 23, 42, 0.065)';
+
+  const quotaProviders = [
+    {
+      key: 'antigravity',
+      name: 'Antigravity',
+      icon: 'rocket-outline' as keyof typeof Ionicons.glyphMap,
+      iconColor: '#F59E0B',
+      active: router9Stats?.quotas?.antigravity?.active || 0,
+      total: router9Stats?.quotas?.antigravity?.total || 0,
+      bars: [
+        {
+          label: '5-Hour',
+          resetText: formatResetCountdown(router9Stats?.quotas?.antigravity?.limit5hReset),
+          pct: router9Stats?.quotas?.antigravity?.limit5h ?? 100,
+        },
+        {
+          label: 'Weekly',
+          resetText: formatResetCountdown(router9Stats?.quotas?.antigravity?.limitWeeklyReset),
+          pct: router9Stats?.quotas?.antigravity?.limitWeekly ?? 100,
+        },
+      ],
+    },
+    {
+      key: 'codebuddy',
+      name: 'CodeBuddy',
+      icon: 'code-slash-outline' as keyof typeof Ionicons.glyphMap,
+      iconColor: '#3B82F6',
+      active: router9Stats?.quotas?.codebuddy?.active || 0,
+      total: router9Stats?.quotas?.codebuddy?.total || 0,
+      bars: [
+        {
+          label: 'Monthly',
+          resetText: formatResetCountdown(router9Stats?.quotas?.codebuddy?.monthly?.resetAt),
+          pct: router9Stats?.quotas?.codebuddy?.monthly?.remainingPct ?? 100,
+        },
+        {
+          label: 'Bonus',
+          resetText: formatResetCountdown(router9Stats?.quotas?.codebuddy?.bonus?.resetAt, 'exp '),
+          pct: router9Stats?.quotas?.codebuddy?.bonus?.remainingPct ?? 100,
+        },
+      ],
+    },
+    {
+      key: 'qoder',
+      name: 'Qoder',
+      icon: 'rocket-outline' as keyof typeof Ionicons.glyphMap,
+      iconColor: '#10B981',
+      active: router9Stats?.quotas?.qoder?.active || 0,
+      total: router9Stats?.quotas?.qoder?.total || 0,
+      bars: [
+        {
+          label: 'Credits',
+          resetText: formatResetCountdown(router9Stats?.quotas?.qoder?.credits?.resetAt),
+          pct: router9Stats?.quotas?.qoder?.credits?.remainingPct ?? 100,
+        },
+      ],
+    },
+  ];
+
+  const moduleItems: {
+    key: SettingsSubScreen;
+    title: string;
+    sub: string;
+    icon: keyof typeof Ionicons.glyphMap;
+    iconColor: string;
+    iconBg: string;
+  }[] = [
+    {
+      key: 'skills',
+      title: 'Skills & toolsets',
+      sub: 'Reusable tools and agent procedures',
+      icon: 'library-outline',
+      iconColor: colors.muted,
+      iconBg: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 23, 42, 0.045)',
+    },
+    {
+      key: 'artifacts',
+      title: 'Artifacts & media',
+      sub: 'Files, reports, and generated outputs',
+      icon: 'cube-outline',
+      iconColor: colors.muted,
+      iconBg: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 23, 42, 0.045)',
+    },
+    {
+      key: 'mcp',
+      title: 'MCP servers',
+      sub: 'Model Context Protocol integrations',
+      icon: 'git-network-outline',
+      iconColor: colors.muted,
+      iconBg: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 23, 42, 0.045)',
+    },
+    {
+      key: 'cron',
+      title: 'Cron jobs',
+      sub: 'Scheduled tasks and background triggers',
+      icon: 'alarm-outline',
+      iconColor: colors.muted,
+      iconBg: isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 23, 42, 0.045)',
+    },
+  ];
+
   return (
     <ScrollView contentContainerStyle={styles.screen}>
       {/* 1. Host System Status at the top */}
       <View style={styles.hostCard}>
         <View style={styles.hostHeader}>
           <View style={styles.hostHeaderLeft}>
-            <Ionicons name="server-outline" size={17} color={colors.primary} />
-            <Text style={styles.hostTitle}>HOST SYSTEM TELEMETRY</Text>
+            <Ionicons name="server-outline" size={15} color={colors.muted} />
+            <Text style={styles.hostTitle}>Host telemetry</Text>
             <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.good }} />
           </View>
-          <Pressable onPress={fetchHostStats} style={styles.compactIcon}>
+          <Pressable
+            onPress={fetchHostStats}
+            style={({ pressed, hovered }: any) => [
+              styles.compactIcon,
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.65, transform: [{ scale: 0.93 }] },
+            ]}
+            accessibilityLabel="Refresh host telemetry"
+          >
             {loadingStats ? (
               <ActivityIndicator size="small" color={colors.primary} />
             ) : (
-              <Ionicons name="refresh-outline" size={16} color={colors.muted} />
+              <Ionicons name="refresh-outline" size={15} color={colors.muted} />
             )}
           </Pressable>
         </View>
 
-        <Text style={styles.listSub}>
+        <Text style={[styles.listSub, { marginTop: -4 }]}>
           {hostname} · {os} {arch} · {cpuCount} vCPUs
         </Text>
 
         <View style={styles.hostGrid}>
           {/* CPU Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>CPU LOAD</Text>
-            <Text style={styles.hostTileValue}>{cpuPct}%</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Load: {loads}</Text>
+            <Text style={styles.hostTileLabel}>CPU load</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{cpuPct}%</Text>
+            <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]} numberOfLines={1}>Load: {loads}</Text>
           </View>
 
           {/* RAM Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>RAM</Text>
-            <Text style={styles.hostTileValue}>{memUsedGb} / {memTotalGb} GB</Text>
+            <Text style={styles.hostTileLabel}>Memory</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{memUsedGb} / {memTotalGb} GB</Text>
             <View style={styles.hostProgressTrack}>
               <View style={[styles.hostProgressFill, { width: `${Math.min(100, Math.max(5, Number(memPct)))}%` }]} />
             </View>
-            <Text style={styles.hostTileSub}>{memPct}% used</Text>
+            <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]}>{memPct}% used</Text>
           </View>
 
           {/* DISK Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>DISK STORAGE</Text>
-            <Text style={styles.hostTileValue}>{diskUsedGb} / {diskTotalGb} GB</Text>
+            <Text style={styles.hostTileLabel}>Disk</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{diskUsedGb} / {diskTotalGb} GB</Text>
             <View style={styles.hostProgressTrack}>
               <View style={[styles.hostProgressFill, { width: `${Math.min(100, Math.max(5, Number(diskPct)))}%`, backgroundColor: colors.primary2 }]} />
             </View>
-            <Text style={styles.hostTileSub}>{diskPct}% used</Text>
+            <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]}>{diskPct}% used</Text>
           </View>
 
           {/* UPTIME & RUNTIME Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>UPTIME & RUNTIME</Text>
-            <Text style={styles.hostTileValue}>{uptimeStr}</Text>
+            <Text style={styles.hostTileLabel}>Uptime</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{uptimeStr}</Text>
             <Text style={styles.hostTileSub} numberOfLines={1}>
               Hermes v{stats?.hermes_version || '0.22.5'} · Py {stats?.python_version || '3.14'}
             </Text>
@@ -5915,91 +6609,89 @@ function SettingsScreen({
       <View style={styles.hostCard}>
         <View style={styles.hostHeader}>
           <View style={styles.hostHeaderLeft}>
-            <Ionicons name="git-network-outline" size={17} color={colors.primary2} />
-            <Text style={styles.hostTitle}>9ROUTER USAGE & QUOTA TRACKER</Text>
+            <Ionicons name="git-network-outline" size={15} color={colors.muted} />
+            <Text style={styles.hostTitle}>9Router usage</Text>
             <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: router9Stats?.available ? colors.good : colors.muted }} />
           </View>
-          <Pressable onPress={fetch9RouterStats} style={styles.compactIcon}>
+          <Pressable
+            onPress={fetch9RouterStats}
+            style={({ pressed, hovered }: any) => [
+              styles.compactIcon,
+              hovered && styles.iconButtonHover,
+              pressed && { opacity: 0.65, transform: [{ scale: 0.93 }] },
+            ]}
+            accessibilityLabel="Refresh 9Router telemetry"
+          >
             {loading9Router ? (
               <ActivityIndicator size="small" color={colors.primary2} />
             ) : (
-              <Ionicons name="refresh-outline" size={16} color={colors.muted} />
+              <Ionicons name="refresh-outline" size={15} color={colors.muted} />
             )}
           </Pressable>
         </View>
 
-        <Text style={styles.listSub}>
+        <Text style={[styles.listSub, { marginTop: -4 }]}>
           Port {router9Stats?.port || 20128} · 9Router Telemetry & Quota Engine
         </Text>
 
         {/* 4 Metrik Utama (Data Today) */}
         <View style={styles.hostGrid}>
-          {/* TOTAL REQUEST Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>TOTAL REQUEST</Text>
-            <Text style={styles.hostTileValue}>{router9Stats?.today?.requests || 0} reqs</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Today's calls</Text>
+            <Text style={styles.hostTileLabel}>Requests</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{router9Stats?.today?.requests || 0}</Text>
+            <Text style={styles.hostTileSub} numberOfLines={1}>Today</Text>
           </View>
 
-          {/* TOTAL INPUT Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>TOTAL INPUT</Text>
-            <Text style={styles.hostTileValue}>{formatCompactNumber(router9Stats?.today?.promptTokens || 0)} tok</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Prompt tokens</Text>
+            <Text style={styles.hostTileLabel}>Input tokens</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{formatCompactNumber(router9Stats?.today?.promptTokens || 0)}</Text>
+            <Text style={styles.hostTileSub} numberOfLines={1}>Prompt</Text>
           </View>
 
-          {/* TOTAL OUTPUT Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>TOTAL OUTPUT</Text>
-            <Text style={styles.hostTileValue}>{formatCompactNumber(router9Stats?.today?.completionTokens || 0)} tok</Text>
+            <Text style={styles.hostTileLabel}>Output tokens</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{formatCompactNumber(router9Stats?.today?.completionTokens || 0)}</Text>
             <Text style={styles.hostTileSub} numberOfLines={1}>Completion</Text>
           </View>
 
-          {/* EST. COST Tile */}
           <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>EST. COST</Text>
-            <Text style={styles.hostTileValue}>${Number(router9Stats?.today?.cost || 0).toFixed(2)}</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Today's spend</Text>
+            <Text style={styles.hostTileLabel}>Est. cost</Text>
+            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>${Number(router9Stats?.today?.cost || 0).toFixed(2)}</Text>
+            <Text style={styles.hostTileSub} numberOfLines={1}>Today</Text>
           </View>
         </View>
 
-        {/* Recent Requests (3 items, 1-line format with comfortable spacing) */}
-        <View style={{ marginTop: 6, paddingTop: 5, borderTopWidth: 1, borderColor: colors.stroke, gap: 4 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4.5 }}>
-              <Ionicons name="time-outline" size={12} color={colors.primary2} />
-              <Text style={{ fontSize: 9.5, fontWeight: '800', color: colors.muted, textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                RECENT MODELS
-              </Text>
-            </View>
-            <Text style={{ fontSize: 9, color: colors.muted }}>3 latest</Text>
+        {/* Recent Requests — hairline list directly on the card */}
+        <View style={{ marginTop: 2, paddingTop: 12, borderTopWidth: 1, borderColor: hairlineSep, gap: 4 }}>
+          <View style={styles.rowBetween}>
+            <Text style={styles.label}>Recent models</Text>
+            <Text style={{ fontSize: 10.5, color: colors.faint }}>Latest 3</Text>
           </View>
 
           {router9Stats?.recentRequests?.length ? (
-            <View style={{ backgroundColor: colors.card2, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.stroke, overflow: 'hidden' }}>
+            <View>
               {router9Stats.recentRequests.slice(0, 3).map((req: any, idx: number) => (
                 <View key={req.id || idx} style={{
                   flexDirection: 'row',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  paddingHorizontal: 9,
-                  paddingVertical: 6.5,
+                  paddingVertical: 9,
                   borderTopWidth: idx > 0 ? 1 : 0,
-                  borderColor: colors.stroke
+                  borderColor: hairlineSep
                 }}>
-                  <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 7, marginRight: 8 }}>
-                    <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.text }} numberOfLines={1}>
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6, marginRight: 8 }}>
+                    <Text style={{ fontSize: 12, fontWeight: '600', color: colors.text, flexShrink: 1 }} numberOfLines={1}>
                       {safeText(req.model || 'Unknown')}
                     </Text>
-                    <Text style={{ fontSize: 9.5, color: colors.muted }} numberOfLines={1}>
+                    <Text style={[{ fontSize: 10.5, color: colors.faint, flexShrink: 0 }, TABULAR_NUMS_STYLE]} numberOfLines={1}>
                       {formatCompactNumber(req.promptTokens)} / {formatCompactNumber(req.completionTokens)}
                     </Text>
                   </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Text style={{ fontSize: 9.5, color: colors.muted }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Text style={[{ fontSize: 10.5, color: colors.faint }, TABULAR_NUMS_STYLE]}>
                       {formatRelativeTime(req.timestamp)}
                     </Text>
-                    <Text style={{ fontSize: 9.5, fontWeight: '700', color: req.cost > 0 ? colors.primary2 : colors.good }}>
+                    <Text style={[{ fontSize: 11, fontWeight: '600', color: req.cost > 0 ? colors.text : colors.good }, TABULAR_NUMS_STYLE]}>
                       {req.cost > 0 ? `$${Number(req.cost).toFixed(3)}` : 'Free'}
                     </Text>
                   </View>
@@ -6007,333 +6699,158 @@ function SettingsScreen({
               ))}
             </View>
           ) : (
-            <Text style={{ fontSize: 10, color: colors.muted, fontStyle: 'italic' }}>
-              Belum ada riwayat request.
+            <Text style={{ fontSize: 11.5, color: colors.faint, paddingVertical: 6 }}>
+              No requests recorded yet.
             </Text>
           )}
         </View>
 
-        {/* Quota Tracker (Unified Container, Inline Horizontal Bars) */}
-        <View style={{ marginTop: 8, paddingTop: 6, borderTopWidth: 1, borderColor: colors.stroke, gap: 5 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4.5 }}>
-              <Ionicons name="speedometer-outline" size={13} color={colors.primary2} />
-              <Text style={{ fontSize: 9.5, fontWeight: '800', color: colors.muted, textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                PROVIDER QUOTA TRACKER
-              </Text>
+        {/* Quota Tracker — hairline list directly on the card */}
+        <View style={{ marginTop: 2, paddingTop: 12, borderTopWidth: 1, borderColor: hairlineSep, gap: 10 }}>
+          <Text style={styles.label}>Provider quotas</Text>
+
+          <View style={{ gap: 10 }}>
+            {quotaProviders.map((qp, idx) => (
+              <React.Fragment key={qp.key}>
+                {idx > 0 ? <View style={{ height: 1, backgroundColor: hairlineSep }} /> : null}
+                <View style={{ gap: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Ionicons name={qp.icon} size={13} color={qp.iconColor} />
+                      <Text style={{ fontSize: 12, fontWeight: '600', color: colors.text }}>{qp.name}</Text>
+                    </View>
+                    <Text style={[{ fontSize: 10.5, fontWeight: '500', color: colors.faint }, TABULAR_NUMS_STYLE]}>
+                      {qp.active}/{qp.total} active
+                    </Text>
+                  </View>
+                  {qp.bars.map(b => (
+                    <QuotaProgressLine key={b.label} label={b.label} resetText={b.resetText} pct={b.pct} />
+                  ))}
+                </View>
+              </React.Fragment>
+            ))}
+          </View>
+        </View>
+      </View>
+
+      {/* Modules */}
+      <View style={styles.menuSection}>
+        <Text style={styles.menuSectionTitle}>Modules</Text>
+        <View style={styles.groupedCard}>
+          {moduleItems.map((item, idx) => (
+            <React.Fragment key={item.key}>
+              {idx > 0 ? <View style={styles.groupedRowDivider} /> : null}
+              <Pressable
+                onPress={() => onOpenSubScreen(item.key)}
+                style={({ pressed, hovered }: any) => [
+                  styles.groupedRow,
+                  hovered && { backgroundColor: tonalSurface },
+                  pressed && { opacity: 0.72, backgroundColor: tonalSurface },
+                ]}
+              >
+                <View style={styles.menuItemIcon}>
+                  <Ionicons name={item.icon} size={17} color={colors.muted} />
+                </View>
+                <View style={styles.menuItemText}>
+                  <Text style={styles.listTitle}>{item.title}</Text>
+                  <Text style={styles.listSub} numberOfLines={1}>{item.sub}</Text>
+                </View>
+                <Ionicons name="chevron-forward" size={15} color={colors.faint} />
+              </Pressable>
+            </React.Fragment>
+          ))}
+        </View>
+      </View>
+
+      {/* Preferences: combined Text size + Voice alerts */}
+      <View style={styles.menuSection}>
+        <Text style={styles.menuSectionTitle}>Preferences</Text>
+        <View style={styles.groupedCard}>
+          <View style={[styles.groupedRow, { justifyContent: 'space-between' }]}>
+            <Text style={styles.listTitle}>Text size</Text>
+            <View style={[styles.drawerFilterRow, { width: 178, flexShrink: 0 }]}>
+              {[{ v: 0.9, l: 'Small' }, { v: 1, l: 'Default' }, { v: 1.15, l: 'Large' }].map(opt => (
+                <Pressable
+                  key={opt.v}
+                  onPress={() => { setTextScale(opt.v); void saveTextScale(opt.v); }}
+                  style={({ pressed }: any) => [
+                    styles.drawerFilterPill,
+                    { paddingVertical: 5 },
+                    textScale === opt.v && styles.drawerFilterPillActive,
+                    pressed && { opacity: 0.78 },
+                  ]}
+                >
+                  <Text style={[styles.drawerFilterText, { fontSize: 11 }, textScale !== opt.v && { color: colors.muted }]}>{opt.l}</Text>
+                </Pressable>
+              ))}
             </View>
           </View>
-
-          <View style={{ backgroundColor: colors.card2, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.stroke, padding: 6, gap: 4.5 }}>
-            {/* 1. Antigravity */}
-            <View style={{ gap: 4 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4.5 }}>
-                  <Ionicons name="rocket-outline" size={12} color="#F59E0B" />
-                  <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.text }}>Antigravity</Text>
-                </View>
-                <Text style={{ fontSize: 9.5, fontWeight: '700', color: colors.muted }}>
-                  {router9Stats?.quotas?.antigravity?.active || 0}/{router9Stats?.quotas?.antigravity?.total || 0} active
-                </Text>
+          <View style={[styles.groupedRowDivider, { marginLeft: 16 }]} />
+          <View style={{ paddingHorizontal: 16, paddingVertical: 13.5, gap: 8 }}>
+            <View style={styles.rowBetween}>
+              <View style={{ flex: 1, paddingRight: 8 }}>
+                <Text style={styles.listTitle}>Voice alerts</Text>
+                <Text style={styles.listSub}>Audio cues for thinking, streaming, and ready</Text>
               </View>
-
-              {/* Line 1: 5-Hour */}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <View style={{ width: 104, flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Text style={{ fontSize: 9.5, color: colors.muted }}>5-Hour</Text>
-                  {formatResetCountdown(router9Stats?.quotas?.antigravity?.limit5hReset) ? (
-                    <Text style={{ fontSize: 8.8, color: colors.primary2 }} numberOfLines={1}>
-                      · {formatResetCountdown(router9Stats?.quotas?.antigravity?.limit5hReset)}
-                    </Text>
-                  ) : null}
-                </View>
-                <View style={[styles.hostProgressTrack, { flex: 1, height: 5.2 }]}>
-                  <View style={[
-                    styles.hostProgressFill,
-                    {
-                      width: `${Math.min(100, Math.max(3, router9Stats?.quotas?.antigravity?.limit5h ?? 100))}%`,
-                      backgroundColor: (router9Stats?.quotas?.antigravity?.limit5h ?? 100) < 20 ? colors.bad : (router9Stats?.quotas?.antigravity?.limit5h ?? 100) < 50 ? colors.warn : colors.good
-                    }
-                  ]} />
-                </View>
-                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.text, width: 32, textAlign: 'right' }}>
-                  {router9Stats?.quotas?.antigravity?.limit5h ?? 100}%
-                </Text>
-              </View>
-
-              {/* Line 2: Weekly */}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <View style={{ width: 104, flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Text style={{ fontSize: 9.5, color: colors.muted }}>Weekly</Text>
-                  {formatResetCountdown(router9Stats?.quotas?.antigravity?.limitWeeklyReset) ? (
-                    <Text style={{ fontSize: 8.8, color: colors.primary2 }} numberOfLines={1}>
-                      · {formatResetCountdown(router9Stats?.quotas?.antigravity?.limitWeeklyReset)}
-                    </Text>
-                  ) : null}
-                </View>
-                <View style={[styles.hostProgressTrack, { flex: 1, height: 5.2 }]}>
-                  <View style={[
-                    styles.hostProgressFill,
-                    {
-                      width: `${Math.min(100, Math.max(3, router9Stats?.quotas?.antigravity?.limitWeekly ?? 100))}%`,
-                      backgroundColor: (router9Stats?.quotas?.antigravity?.limitWeekly ?? 100) < 20 ? colors.bad : (router9Stats?.quotas?.antigravity?.limitWeekly ?? 100) < 50 ? colors.warn : colors.good
-                    }
-                  ]} />
-                </View>
-                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.text, width: 32, textAlign: 'right' }}>
-                  {router9Stats?.quotas?.antigravity?.limitWeekly ?? 100}%
-                </Text>
-              </View>
+              <Pressable
+                onPress={() => {
+                  const next = !soundEnabled;
+                  setSoundEnabled(next);
+                  saveSoundEnabled(next);
+                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+                }}
+                style={({ pressed }: any) => [styles.toggle, soundEnabled && styles.toggleOn, pressed && { opacity: 0.8 }]}
+              >
+                <View style={[styles.knob, soundEnabled && styles.knobOn]} />
+              </Pressable>
             </View>
-
-            {/* Divider */}
-            <View style={{ height: 1, backgroundColor: colors.stroke, marginVertical: 1 }} />
-
-            {/* 2. Codebuddy */}
-            <View style={{ gap: 4 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4.5 }}>
-                  <Ionicons name="code-slash-outline" size={12} color="#3B82F6" />
-                  <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.text }}>CodeBuddy</Text>
-                </View>
-                <Text style={{ fontSize: 9.5, fontWeight: '700', color: colors.muted }}>
-                  {router9Stats?.quotas?.codebuddy?.active || 0}/{router9Stats?.quotas?.codebuddy?.total || 0} active
-                </Text>
-              </View>
-
-              {/* Line 1: Monthly */}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <View style={{ width: 104, flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Text style={{ fontSize: 9.5, color: colors.muted }}>Monthly</Text>
-                  {formatResetCountdown(router9Stats?.quotas?.codebuddy?.monthly?.resetAt) ? (
-                    <Text style={{ fontSize: 8.8, color: colors.primary2 }} numberOfLines={1}>
-                      · {formatResetCountdown(router9Stats?.quotas?.codebuddy?.monthly?.resetAt)}
-                    </Text>
-                  ) : null}
-                </View>
-                <View style={[styles.hostProgressTrack, { flex: 1, height: 5.2 }]}>
-                  <View style={[
-                    styles.hostProgressFill,
-                    {
-                      width: `${Math.min(100, Math.max(3, router9Stats?.quotas?.codebuddy?.monthly?.remainingPct ?? 100))}%`,
-                      backgroundColor: (router9Stats?.quotas?.codebuddy?.monthly?.remainingPct ?? 100) < 20 ? colors.bad : (router9Stats?.quotas?.codebuddy?.monthly?.remainingPct ?? 100) < 50 ? colors.warn : colors.good
-                    }
-                  ]} />
-                </View>
-                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.text, width: 32, textAlign: 'right' }}>
-                  {router9Stats?.quotas?.codebuddy?.monthly?.remainingPct ?? 100}%
-                </Text>
-              </View>
-
-              {/* Line 2: Bonus (Bonus 1 & 2 Combined) */}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <View style={{ width: 104, flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Text style={{ fontSize: 9.5, color: colors.muted }}>Bonus</Text>
-                  {formatResetCountdown(router9Stats?.quotas?.codebuddy?.bonus?.resetAt, 'exp ') ? (
-                    <Text style={{ fontSize: 8.8, color: colors.primary2 }} numberOfLines={1}>
-                      · {formatResetCountdown(router9Stats?.quotas?.codebuddy?.bonus?.resetAt, 'exp ')}
-                    </Text>
-                  ) : null}
-                </View>
-                <View style={[styles.hostProgressTrack, { flex: 1, height: 5.2 }]}>
-                  <View style={[
-                    styles.hostProgressFill,
-                    {
-                      width: `${Math.min(100, Math.max(3, router9Stats?.quotas?.codebuddy?.bonus?.remainingPct ?? 100))}%`,
-                      backgroundColor: (router9Stats?.quotas?.codebuddy?.bonus?.remainingPct ?? 100) < 20 ? colors.bad : (router9Stats?.quotas?.codebuddy?.bonus?.remainingPct ?? 100) < 50 ? colors.warn : colors.good
-                    }
-                  ]} />
-                </View>
-                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.text, width: 32, textAlign: 'right' }}>
-                  {router9Stats?.quotas?.codebuddy?.bonus?.remainingPct ?? 100}%
-                </Text>
-              </View>
-            </View>
-
-            {/* Divider */}
-            <View style={{ height: 1, backgroundColor: colors.stroke, marginVertical: 1 }} />
-
-            {/* 3. Qoder */}
-            <View style={{ gap: 4 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4.5 }}>
-                  <Ionicons name="sparkles-outline" size={12} color="#10B981" />
-                  <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.text }}>Qoder</Text>
-                </View>
-                <Text style={{ fontSize: 9.5, fontWeight: '700', color: colors.muted }}>
-                  {router9Stats?.quotas?.qoder?.active || 0}/{router9Stats?.quotas?.qoder?.total || 0} active
-                </Text>
-              </View>
-
-              {/* Line 1 (Cuma punya 1 line): Credits */}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <View style={{ width: 104, flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Text style={{ fontSize: 9.5, color: colors.muted }}>Credits</Text>
-                  {formatResetCountdown(router9Stats?.quotas?.qoder?.credits?.resetAt) ? (
-                    <Text style={{ fontSize: 8.8, color: colors.primary2 }} numberOfLines={1}>
-                      · {formatResetCountdown(router9Stats?.quotas?.qoder?.credits?.resetAt)}
-                    </Text>
-                  ) : null}
-                </View>
-                <View style={[styles.hostProgressTrack, { flex: 1, height: 5.2 }]}>
-                  <View style={[
-                    styles.hostProgressFill,
-                    {
-                      width: `${Math.min(100, Math.max(3, router9Stats?.quotas?.qoder?.credits?.remainingPct ?? 100))}%`,
-                      backgroundColor: (router9Stats?.quotas?.qoder?.credits?.remainingPct ?? 100) < 20 ? colors.bad : (router9Stats?.quotas?.qoder?.credits?.remainingPct ?? 100) < 50 ? colors.warn : colors.good
-                    }
-                  ]} />
-                </View>
-                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.text, width: 32, textAlign: 'right' }}>
-                  {router9Stats?.quotas?.qoder?.credits?.remainingPct ?? 100}%
-                </Text>
-              </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+              <Pressable
+                onPress={() => playVoiceAlert('processing', { provider: 'combos', model: 'MODELSPAN', reasoning: 'high' })}
+                style={({ pressed }: any) => [pressed && { opacity: 0.6 }]}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: '500', color: colors.muted }}>Test processing</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => playVoiceAlert('streaming')}
+                style={({ pressed }: any) => [pressed && { opacity: 0.6 }]}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: '500', color: colors.muted }}>Test streaming</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => playVoiceAlert('allclear')}
+                style={({ pressed }: any) => [pressed && { opacity: 0.6 }]}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: '500', color: colors.muted }}>Test ready</Text>
+              </Pressable>
             </View>
           </View>
         </View>
       </View>
 
-      {/* 2. Integrated Modules & Sub-screens (Skills, Artifacts, MCP, Cron) */}
+      {/* Connection */}
       <View style={styles.menuSection}>
-        <Text style={styles.menuSectionTitle}>INTEGRATED MODULES & SURFACES</Text>
-
-        <Pressable onPress={() => onOpenSubScreen('skills')} style={styles.menuItemRow}>
-          <View style={styles.menuItemIcon}>
-            <Ionicons name="library-outline" size={20} color={colors.primary} />
-          </View>
-          <View style={styles.menuItemText}>
-            <Text style={styles.listTitle}>Skills & Toolsets</Text>
-            <Text style={styles.listSub} numberOfLines={1}>Kelola reusable skills, tools & procedures agen</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={colors.muted} />
-        </Pressable>
-
-        <Pressable onPress={() => onOpenSubScreen('artifacts')} style={styles.menuItemRow}>
-          <View style={styles.menuItemIcon}>
-            <Ionicons name="sparkles-outline" size={20} color={colors.primary2} />
-          </View>
-          <View style={styles.menuItemText}>
-            <Text style={styles.listTitle}>Artifacts & Media</Text>
-            <Text style={styles.listSub} numberOfLines={1}>Review files, reports, and generated code artifacts</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={colors.muted} />
-        </Pressable>
-
-        <Pressable onPress={() => onOpenSubScreen('mcp')} style={styles.menuItemRow}>
-          <View style={styles.menuItemIcon}>
-            <Ionicons name="git-network-outline" size={20} color={colors.warn} />
-          </View>
-          <View style={styles.menuItemText}>
-            <Text style={styles.listTitle}>MCP Tool Server</Text>
-            <Text style={styles.listSub} numberOfLines={1}>Manage Model Context Protocol integrations</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={colors.muted} />
-        </Pressable>
-
-        <Pressable onPress={() => onOpenSubScreen('cron')} style={styles.menuItemRow}>
-          <View style={styles.menuItemIcon}>
-            <Ionicons name="alarm-outline" size={20} color={colors.good} />
-          </View>
-          <View style={styles.menuItemText}>
-            <Text style={styles.listTitle}>Scheduled Cron Jobs</Text>
-            <Text style={styles.listSub} numberOfLines={1}>Background schedules and operator triggers</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={colors.muted} />
-        </Pressable>
-      </View>
-
-      {/* Voice Alerts Card */}
-      <View style={styles.menuSection}>
-        <Text style={styles.menuSectionTitle}>UKURAN TEKS CHAT</Text>
-        <Card>
-          <Text style={styles.listSub}>Besar teks di layar chat (langsung berlaku, tanpa reload).</Text>
-          <View style={[styles.row, { marginTop: 8 }]}>
-            {[{ v: 0.9, l: 'Kecil' }, { v: 1, l: 'Normal' }, { v: 1.15, l: 'Besar' }].map(opt => (
-              <Pressable
-                key={opt.v}
-                onPress={() => { setTextScale(opt.v); void saveTextScale(opt.v); }}
-                style={[styles.drawerFilterPill, textScale === opt.v && styles.drawerFilterPillActive]}
-              >
-                <Text style={styles.drawerFilterText}>{opt.l}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </Card>
-      </View>
-
-      <View style={styles.menuSection}>
-        <Text style={styles.menuSectionTitle}>CYBERPUNK VOICE ALERTS</Text>
-        <Card>
-          <View style={styles.rowBetween}>
-            <View style={{ flex: 1, paddingRight: 8 }}>
-              <Text style={styles.listTitle}>Cyberpunk AI Voice</Text>
-              <Text style={styles.listSub}>
-                "Processing your request" saat mikir, "Streaming" saat ngetik, & "All clear" saat selesai
-              </Text>
-            </View>
-            <Pressable
-              onPress={() => {
-                const next = !soundEnabled;
-                setSoundEnabled(next);
-                saveSoundEnabled(next);
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
-              }}
-              style={[styles.toggle, soundEnabled && styles.toggleOn]}
-            >
-              <View style={[styles.knob, soundEnabled && styles.knobOn]} />
-            </Pressable>
-          </View>
-          <View style={[styles.row, { marginTop: 10, flexWrap: 'wrap', gap: 6 }]}>
-            <Button
-              text='Play "Processing"'
-              secondary
-              icon="play-outline"
-              onPress={() => playVoiceAlert('processing', {
-                provider: 'combos',
-                model: 'MODELSPAN',
-                reasoning: 'high'
-              })}
-            />
-            <Button
-              text='Play "Streaming"'
-              secondary
-              icon="radio-outline"
-              onPress={() => playVoiceAlert('streaming')}
-            />
-            <Button
-              text='Play "All clear"'
-              secondary
-              icon="checkmark-done-outline"
-              onPress={() => playVoiceAlert('allclear')}
-            />
-          </View>
-        </Card>
-      </View>
-
-      {/* 3. Server & Connection */}
-      <View style={styles.menuSection}>
-        <Text style={styles.menuSectionTitle}>SERVER & CONNECTION</Text>
+        <Text style={styles.menuSectionTitle}>Connection</Text>
         <Card>
           <View style={styles.rowBetween}>
             <Text style={styles.listTitle}>{profile?.name || 'Hermes Agent'}</Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
               <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.good }} />
-              <Text style={{ fontSize: 9.5, fontWeight: '800', color: colors.good, letterSpacing: 0.5 }}>CONNECTED</Text>
+              <Text style={{ fontSize: 11, fontWeight: '500', color: colors.muted }}>Connected</Text>
             </View>
           </View>
-          <Text style={styles.listSub}>{profile?.baseUrl || 'Not connected'}</Text>
-          <Text style={styles.muted}>Auth mode: {profile?.authMode || 'basic'} · User: {profile?.username || 'admin'}</Text>
+          <Text style={styles.listSub}>{profile?.baseUrl || 'Not connected'} · {profile?.username || 'admin'}</Text>
           {onDisconnect ? (
-            <View style={{ marginTop: 8 }}>
-              <Button text="Disconnect Server" secondary icon="log-out-outline" onPress={onDisconnect} />
+            <View style={{ marginTop: 2, alignSelf: 'flex-start' }}>
+              <Button text="Disconnect" secondary icon="log-out-outline" onPress={onDisconnect} />
             </View>
           ) : null}
         </Card>
       </View>
 
-      {/* 4. Profile Management */}
+      {/* Profiles */}
       <View style={styles.menuSection}>
-        <Text style={styles.menuSectionTitle}>PROFILE MANAGEMENT</Text>
+        <Text style={styles.menuSectionTitle}>Profiles</Text>
         <ProfileCopyPanel rest={rest} />
       </View>
     </ScrollView>
@@ -6364,7 +6881,20 @@ function ProfileCopyPanel({ rest }: { rest: HermesRestClient | null }) {
     {loading ? <LoadingBlock label="Loading profiles…" compact /> : profiles.map((p:any)=><View key={safeText(p.name)} style={styles.compactListItem}><View style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(p.name)}</Text><Text style={styles.listSub} numberOfLines={1}>{safeText(p.provider||'provider?')} · {safeText(p.model||'model?')} · {p.has_alias?'alias':'no alias'}</Text></View><Pressable onPress={()=>setSource(safeText(p.name))} style={[styles.miniPill, source===safeText(p.name)&&styles.miniPillActive]}><Text style={styles.miniPillText}>{source===safeText(p.name)?'Source':'Use'}</Text></Pressable></View></View>)}
     <Label text="Copy from"/><Input value={source} onChangeText={setSource} placeholder="default" autoCapitalize="none" />
     <Label text="New profile / alias"/><Input value={newName} onChangeText={setNewName} placeholder="founder-agent" autoCapitalize="none" />
-    <View style={styles.row}><Pressable onPress={()=>setCloneAll(v=>!v)} style={[styles.drawerFilterPill, cloneAll && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>{cloneAll?'Full copy':'Config only'}</Text></Pressable><Pressable onPress={()=>setIncludeAlias(v=>!v)} style={[styles.drawerFilterPill, includeAlias && styles.drawerFilterPillActive]}><Text style={styles.drawerFilterText}>{includeAlias?'--alias on':'--alias off'}</Text></Pressable></View>
+    <View style={styles.drawerFilterRow}>
+      <Pressable
+        onPress={() => setCloneAll(v => !v)}
+        style={({ pressed }: any) => [styles.drawerFilterPill, cloneAll && styles.drawerFilterPillActive, pressed && { opacity: 0.8 }]}
+      >
+        <Text style={styles.drawerFilterText}>{cloneAll ? 'Full copy' : 'Config only'}</Text>
+      </Pressable>
+      <Pressable
+        onPress={() => setIncludeAlias(v => !v)}
+        style={({ pressed }: any) => [styles.drawerFilterPill, includeAlias && styles.drawerFilterPillActive, pressed && { opacity: 0.8 }]}
+      >
+        <Text style={styles.drawerFilterText}>{includeAlias ? '--alias on' : '--alias off'}</Text>
+      </Pressable>
+    </View>
     <Button text="Copy profile + alias" icon="copy-outline" onPress={copyExistingProfile} />
     <View style={styles.divider} />
     <Label text="Distribution source"/><Input value={installSource} onChangeText={setInstallSource} placeholder="https://github.com/org/hermes-profile" autoCapitalize="none" />
@@ -6374,13 +6904,13 @@ function ProfileCopyPanel({ rest }: { rest: HermesRestClient | null }) {
 }
 
 function LoadingBlock({ label, compact }: { label: string; compact?: boolean }) { const { colors, styles } = useTheme(); return <View style={[styles.loading, compact && { padding: 12 }]}><ActivityIndicator color={colors.primary2} /><Text style={styles.muted}>{label}</Text></View>; }
-function ToggleRow({ title, sub, on, onPress }: { title:string; sub:string; on:boolean; onPress:()=>void }) { const { styles } = useTheme(); return <Pressable style={styles.listItem} onPress={onPress}><View style={{flex:1}}><Text style={styles.listTitle}>{title}</Text><Text style={styles.listSub}>{sub}</Text></View><View style={[styles.toggle,on&&styles.toggleOn]}><View style={[styles.knob,on&&styles.knobOn]}/></View></Pressable>; }
+function ToggleRow({ title, sub, on, onPress }: { title:string; sub:string; on:boolean; onPress:()=>void }) { const { styles } = useTheme(); return <Pressable style={({ pressed }: any) => [styles.listItem, pressed && { opacity: 0.78 }]} onPress={onPress}><View style={{flex:1}}><Text style={styles.listTitle}>{title}</Text><Text style={styles.listSub}>{sub}</Text></View><View style={[styles.toggle,on&&styles.toggleOn]}><View style={[styles.knob,on&&styles.knobOn]}/></View></Pressable>; }
 function JsonCard({ title, data }: { title:string; data:any }) { const { styles } = useTheme(); return <Card><Text style={styles.sectionTitle}>{title}</Text><Text style={styles.code}>{safeText(data ?? {}).slice(0,2200)}</Text></Card>; }
 function Empty({ title, body }: { title:string; body:string }) { const { styles } = useTheme(); return <Card><Text style={styles.sectionTitle}>{title}</Text><Text style={styles.muted}>{body}</Text></Card>; }
 function Card({ children }: { children: React.ReactNode }) { const { styles } = useTheme(); return <View style={styles.card}>{children}</View>; }
 function Label({ text }: { text:string }) { const { styles } = useTheme(); return <Text style={styles.label}>{text}</Text>; }
 function Input(props: any) { const { colors, styles } = useTheme(); return <TextInput {...props} placeholderTextColor={colors.faint} style={[styles.input, props.multiline && { minHeight: 96, textAlignVertical: 'top' }, props.style]} />; }
-function Button({ text, icon, onPress, secondary, disabled }: { text:string; icon?: keyof typeof Ionicons.glyphMap; onPress?:()=>void; secondary?:boolean; disabled?:boolean }) { const { colors, styles } = useTheme(); return <Pressable disabled={disabled} onPress={onPress} style={({ pressed }) => [styles.button, secondary && styles.buttonSecondary, disabled && { opacity: 0.45 }, pressed && !disabled && { opacity: 0.65, transform: [{ scale: 0.97 }] }]}>{icon?<Ionicons name={icon} size={17} color={secondary ? colors.primary : '#ffffff'}/>:null}<Text style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{text}</Text></Pressable>; }
+function Button({ text, icon, onPress, secondary, disabled }: { text:string; icon?: keyof typeof Ionicons.glyphMap; onPress?:()=>void; secondary?:boolean; disabled?:boolean }) { const { colors, styles } = useTheme(); return <Pressable disabled={disabled} onPress={onPress} style={({ pressed, hovered }: any) => [styles.button, secondary && styles.buttonSecondary, disabled && { opacity: 0.45 }, hovered && !disabled && { opacity: 0.9 }, pressed && !disabled && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}>{icon?<Ionicons name={icon} size={15} color={secondary ? colors.text : colors.primaryInk}/>:null}<Text style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{text}</Text></Pressable>; }
 function Command({ text }: { text:string }) { const { styles } = useTheme(); return <Text style={styles.code}>{text}</Text>; }
 
 const styles = fallbackStyles;

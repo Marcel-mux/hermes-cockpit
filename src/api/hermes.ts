@@ -462,37 +462,42 @@ export class HermesRpcClient {
     });
   }
 
-  createSession(params: Record<string, any> = {}) { return this.request('session.create', { cols: 80, profile: this.activeProfileName, ...params }); }
-  resumeSession(session_id: string, params: Record<string, any> = {}) { return this.request('session.resume', { session_id, profile: this.activeProfileName, ...params }); }
-  sessionList(limit = 50, params: Record<string, any> = {}) { return this.request('session.list', { limit, profile: this.activeProfileName, ...params }); }
+  private withProfile(params: Record<string, any> = {}) {
+    return this.activeProfileName ? { profile: this.activeProfileName, ...params } : params;
+  }
+
+  createSession(params: Record<string, any> = {}) { return this.request('session.create', this.withProfile({ cols: 80, ...params })); }
+  resumeSession(session_id: string, params: Record<string, any> = {}) { return this.request('session.resume', this.withProfile({ session_id, ...params })); }
+  sessionList(limit = 50, params: Record<string, any> = {}) { return this.request('session.list', this.withProfile({ limit, ...params })); }
   // Slash-command catalog (name + description). Commands themselves are
   // executed client-side — the gateway has no command.run RPC.
-  commandsCatalog() { return this.request<any>('commands.catalog', {}, 20000); }
-  sessionHistory(session_id: string, params: Record<string, any> = {}) { return this.request('session.history', { session_id, profile: this.activeProfileName, ...params }); }
+  commandsCatalog() { return this.request<any>('commands.catalog', this.withProfile({}), 20000); }
+  sessionHistory(session_id: string, params: Record<string, any> = {}) { return this.request('session.history', this.withProfile({ session_id, ...params })); }
   attachFile(sessionId: string, name: string, dataUrl: string) {
-    return this.request<{ attached: boolean; name: string; path: string; ref_path: string; ref_text: string; uploaded: boolean }>('file.attach', {
+    return this.request<{ attached: boolean; name: string; path: string; ref_path: string; ref_text: string; uploaded: boolean }>('file.attach', this.withProfile({
       session_id: sessionId,
       name,
       data_url: dataUrl
-    });
+    }));
   }
   attachImageBytes(sessionId: string, filename: string, contentBase64: string) {
-    return this.request<{ attached: boolean; path: string; name: string; text: string }>('image.attach_bytes', {
+    return this.request<{ attached: boolean; path: string; name: string; text: string }>('image.attach_bytes', this.withProfile({
       session_id: sessionId,
       filename,
       content_base64: contentBase64
-    });
+    }));
   }
-  submitPrompt(session_id: string, text: string) {
+  submitPrompt(session_id: string, text: string, submission_id?: string) {
+    const id = submission_id || (globalThis as any)?.crypto?.randomUUID?.() || `cockpit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     return this.request<{ admission_id?: string; status?: 'queued' | 'started' | 'unknown' | 'terminal' }>(
-      'prompt.submit', { session_id, text });
+      'prompt.submit', this.withProfile({ session_id, text, submission_id: id }));
   }
   // Admission yang masih `queued` bisa di-steer ke turn berjalan atau dibatalkan.
   steerQueued(session_id: string, admission_id: string) {
-    return this.request('prompt.steer_queued', { session_id, admission_id });
+    return this.request('prompt.steer_queued', this.withProfile({ session_id, admission_id }));
   }
   cancelQueued(session_id: string, admission_id: string) {
-    return this.request('prompt.cancel', { session_id, admission_id });
+    return this.request('prompt.cancel', this.withProfile({ session_id, admission_id }));
   }
   // Eksekusi slash command di sisi gateway. Beda dari submitPrompt: prompt.submit cuma
   // neruskan teks ke model, sedangkan slash.exec benar-benar menjalankan command-nya.
@@ -500,17 +505,17 @@ export class HermesRpcClient {
   slashExec(session_id: string, command: string) {
     const isCompress = /^\/(?:compress|compact)\b/i.test(command.trim());
     const timeoutMs = isCompress ? 180000 : 60000;
-    return this.request<any>('slash.exec', { session_id, command }, timeoutMs);
+    return this.request<any>('slash.exec', this.withProfile({ session_id, command }), timeoutMs);
   }
-  interrupt(session_id: string) { return this.request('session.interrupt', { session_id }); }
+  interrupt(session_id: string) { return this.request('session.interrupt', this.withProfile({ session_id })); }
   approval(session_id: string, choice: 'once' | 'deny' | 'session' | 'always', prompt_id?: string, execution_generation?: number) {
     if (prompt_id) {
       this.respondToServerRequest(prompt_id, { choice });
     }
     if (prompt_id && execution_generation !== undefined) {
-      return this.request('approval.respond', { session_id, choice, prompt_id, execution_generation });
+      return this.request('approval.respond', this.withProfile({ session_id, choice, prompt_id, execution_generation }));
     }
-    return this.request('approval.respond', { session_id, choice });
+    return this.request('approval.respond', this.withProfile({ session_id, choice }));
   }
   clarify(session_id: string, answer: string, prompt_id?: string, execution_generation?: number, qid = 'q0') {
     if (prompt_id) {
@@ -522,9 +527,9 @@ export class HermesRpcClient {
       });
     }
     if (prompt_id && execution_generation !== undefined) {
-      return this.request('clarify.respond', { session_id, answer, prompt_id, execution_generation });
+      return this.request('clarify.respond', this.withProfile({ session_id, answer, prompt_id, execution_generation }));
     }
-    return this.request('clarify.respond', { session_id, request_id: prompt_id, answer });
+    return this.request('clarify.respond', this.withProfile({ session_id, request_id: prompt_id, answer }));
   }
   close() { this.stopKeepAlive(); const ws = this.ws; if (ws) this.intentional.add(ws); ws?.close(); this.ws = undefined; }
 }

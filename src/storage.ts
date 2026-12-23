@@ -151,3 +151,14 @@ export async function saveTextScale(scale: number): Promise<void> {
     window.dispatchEvent(new Event(TEXT_SCALE_EVENT));
   }
 }
+
+const DESKTOP_SIDEBAR_HIDDEN_KEY = 'hermes-mobile.desktop-sidebar-hidden.v1';
+
+export async function loadDesktopSidebarHidden(): Promise<boolean> {
+  const raw = await getItem(DESKTOP_SIDEBAR_HIDDEN_KEY);
+  return raw === 'true';
+}
+
+export async function saveDesktopSidebarHidden(hidden: boolean): Promise<void> {
+  await setItem(DESKTOP_SIDEBAR_HIDDEN_KEY, hidden ? 'true' : 'false');
+}
