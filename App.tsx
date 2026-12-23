@@ -1279,14 +1279,7 @@ export default function App() {
   return (
     <ThemeContext.Provider value={{ colors: currentColors, styles: currentStyles, isDark, themePreset, toggleTheme, setThemePreset, openThemePicker }}>
       <SafeAreaProvider>
-        <SafeAreaView style={currentStyles.safe} edges={Platform.OS === 'web' ? [] : ['top', 'bottom', 'left', 'right']}>
-          <LinearGradient colors={currentColors.bgGradient} style={StyleSheet.absoluteFill} />
-          {Platform.OS === 'web' ? (
-            <>
-              <View pointerEvents="none" nativeID="cockpit-liquid-backdrop" style={StyleSheet.absoluteFill} />
-              <View pointerEvents="none" nativeID="cockpit-liquid-grain" style={StyleSheet.absoluteFill} />
-            </>
-          ) : null}
+        <SafeAreaView nativeID={tab !== 'home' ? 'cockpit-safe' : 'cockpit-safe-home'} style={currentStyles.safe} edges={Platform.OS === 'web' ? [] : ['top', 'bottom', 'left', 'right']}>
           <View style={currentStyles.root}>
           {tab !== 'home' ? (
             <Header
@@ -1310,9 +1303,16 @@ export default function App() {
               }
             />
           ) : null}
-          <View nativeID="cockpit-main-body" style={[styles.body, { overflow: 'hidden' }, isDesktop && tab !== 'home' && { flexDirection: 'row' }]}>
+          <View nativeID="cockpit-main-body" style={[styles.body, { overflow: 'hidden', backgroundColor: currentColors.bg }, isDesktop && tab !== 'home' && { flexDirection: 'row' }]}>
+            <LinearGradient colors={currentColors.bgGradient} style={StyleSheet.absoluteFill} />
+            {Platform.OS === 'web' ? (
+              <>
+                <View pointerEvents="none" nativeID="cockpit-liquid-backdrop" style={StyleSheet.absoluteFill} />
+                <View pointerEvents="none" nativeID="cockpit-liquid-grain" style={StyleSheet.absoluteFill} />
+              </>
+            ) : null}
             {tab === 'home' && (
-              <View style={{ flex: 1 }}>
+              <View style={{ flex: 1, zIndex: 1 }}>
                 <ConnectScreen isDesktop={isDesktop} profiles={profiles} active={profile} status={status} error={error} statusPayload={statusPayload} onSelect={setProfile} onSave={async (p: ConnectionProfile) => { setProfile(p); setProfiles(await upsertProfile(p)); await connect(p); }} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />
               </View>
             )}
@@ -1320,6 +1320,7 @@ export default function App() {
             {/* Chat stays mounted so typed prompt text, attachments, and scroll position are fully preserved across tab switches */}
             <View
               style={[
+                { zIndex: 1 },
                 tab === 'chat'
                   ? { flex: 1, minWidth: 0 }
                   : (isDesktop && tab !== 'home')
@@ -1369,7 +1370,7 @@ export default function App() {
             </View>
 
             {tab !== 'chat' && tab !== 'home' ? (
-              <Animated.View style={[{ flex: 1, minWidth: 0 }, tabAnimStyle]}>
+              <Animated.View style={[{ flex: 1, minWidth: 0, zIndex: 1 }, tabAnimStyle]}>
                 <View style={{ flex: 1, width: '100%' }}>
                   {tab === 'logs' && <LogsScreen rest={rest} />}
                   {tab === 'pulse' && (
