@@ -8,7 +8,7 @@ import * as Haptics from 'expo-haptics';
 
 import { HermesRestClient, HermesRpcClient, normalizeBaseUrl, prepareConnectionProfile } from './src/api/hermes';
 import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadThemePreset, saveThemePreset, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, loadDesktopSidebarHidden, saveDesktopSidebarHidden, TEXT_SCALE_EVENT } from './src/storage';
-import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, getThemeLiquidOrbs, isValidThemePreset, radius, shadow } from './src/theme';
+import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, getThemeChromeColor, getThemeLiquidOrbs, isValidThemePreset, radius, shadow } from './src/theme';
 import { MarkdownView } from './src/MarkdownView';
 
 const ThemeContext = React.createContext<{
@@ -462,6 +462,7 @@ export default function App() {
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof document === 'undefined') return;
     const bg = currentColors.bg;
+    const chromeBg = getThemeChromeColor(themePreset, isDark);
     const orbs = getThemeLiquidOrbs(themePreset, isDark);
     const nudgeHex = (hex: string): string => {
       const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
@@ -477,19 +478,20 @@ export default function App() {
     const applyChrome = (nudge = false) => {
       const rootEl = document.documentElement;
       rootEl.style.colorScheme = isDark ? 'dark' : 'light';
-      rootEl.style.backgroundColor = bg;
+      rootEl.style.backgroundColor = chromeBg;
       rootEl.dataset.cockpitMode = isDark ? 'dark' : 'light';
       rootEl.dataset.cockpitPreset = themePreset;
       rootEl.style.setProperty('--cockpit-bg', bg);
+      rootEl.style.setProperty('--cockpit-chrome', chromeBg);
       rootEl.style.setProperty('--cockpit-primary', currentColors.primary);
       rootEl.style.setProperty('--cockpit-primary2', currentColors.primary2);
       rootEl.style.setProperty('--cockpit-wash', orbs[0]);
       rootEl.style.setProperty('--cockpit-wash-edge', orbs[1]);
-      document.body.style.backgroundColor = bg;
+      document.body.style.backgroundColor = chromeBg;
       const appRoot = document.getElementById('root');
-      if (appRoot) appRoot.style.backgroundColor = bg;
+      if (appRoot) appRoot.style.backgroundColor = chromeBg;
 
-      // Update default + media-scoped theme-color tags together so Chrome Android cannot fall back to #f8f9fe on resume.
+      // Update default + media-scoped theme-color tags together to match the navbar color.
       const metaIds = ['cockpit-theme-color', 'cockpit-theme-color-light', 'cockpit-theme-color-dark'];
       let metas = metaIds
         .map((id) => document.getElementById(id) as HTMLMetaElement | null)
@@ -512,13 +514,13 @@ export default function App() {
       };
       if (nudge) {
         // 1/255 imperceptible step for ~60ms forces Chromium to dispatch DidChangeThemeColor to the Android window.
-        setAllMeta(nudgeHex(bg));
+        setAllMeta(nudgeHex(chromeBg));
         if (rafId) cancelAnimationFrame(rafId);
         rafId = requestAnimationFrame(() => {
-          timers.push(window.setTimeout(() => setAllMeta(bg), 60));
+          timers.push(window.setTimeout(() => setAllMeta(chromeBg), 60));
         });
       } else {
-        setAllMeta(bg);
+        setAllMeta(chromeBg);
       }
 
       let appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');

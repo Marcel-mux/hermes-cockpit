@@ -4,9 +4,9 @@
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta id="cockpit-theme-color" name="theme-color" content="#0b0d11" />
-    <meta id="cockpit-theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8" />
-    <meta id="cockpit-theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d11" />
+    <meta id="cockpit-theme-color" name="theme-color" content="#12151c" />
+    <meta id="cockpit-theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#fcfcfd" />
+    <meta id="cockpit-theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#12151c" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -17,29 +17,31 @@
           var preset = localStorage.getItem('hermes-mobile.theme-preset.v1') || 'hermes';
           var isDark = mode !== 'light';
           var bgs = {
-            hermes: { d: '#0b0d11', l: '#f5f6f8' },
-            lime: { d: '#0b0c0a', l: '#f5f7ee' },
-            blush: { d: '#0c0d13', l: '#f5f5f9' },
-            lagoon: { d: '#080c12', l: '#f2f7f9' },
-            neon: { d: '#0b0b10', l: '#f6f5f9' },
-            ember: { d: '#0e0a09', l: '#f8f4f0' },
-            horizon: { d: '#0b0e13', l: '#f7f4ef' },
-            ultraviolet: { d: '#0d0a12', l: '#f7f4fa' }
+            hermes: { d: '#0b0d11', l: '#f5f6f8', cd: '#12151c', cl: '#fcfcfd' },
+            lime: { d: '#0b0c0a', l: '#f5f7ee', cd: '#11140f', cl: '#fcfcfd' },
+            blush: { d: '#0c0d13', l: '#f5f5f9', cd: '#13151e', cl: '#fcfcfd' },
+            lagoon: { d: '#080c12', l: '#f2f7f9', cd: '#0d141d', cl: '#fcfcfd' },
+            neon: { d: '#0b0b10', l: '#f6f5f9', cd: '#12111a', cl: '#fcfcfd' },
+            ember: { d: '#0e0a09', l: '#f8f4f0', cd: '#160f0d', cl: '#fcfcfd' },
+            horizon: { d: '#0b0e13', l: '#f7f4ef', cd: '#11161e', cl: '#fcfcfd' },
+            ultraviolet: { d: '#0d0a12', l: '#f7f4fa', cd: '#140f1e', cl: '#fcfcfd' }
           };
           var entry = bgs[preset] || bgs.hermes;
           var bg = isDark ? entry.d : entry.l;
+          var chrome = isDark ? entry.cd : entry.cl;
           var root = document.documentElement;
           root.style.colorScheme = isDark ? 'dark' : 'light';
-          root.style.backgroundColor = bg;
+          root.style.backgroundColor = chrome;
           root.style.setProperty('--cockpit-bg', bg);
+          root.style.setProperty('--cockpit-chrome', chrome);
           root.dataset.cockpitMode = isDark ? 'dark' : 'light';
           root.dataset.cockpitPreset = preset;
           var ids = ['cockpit-theme-color', 'cockpit-theme-color-light', 'cockpit-theme-color-dark'];
           for (var i = 0; i < ids.length; i++) {
             var m = document.getElementById(ids[i]);
             if (m) {
-              m.content = bg;
-              m.setAttribute('content', bg);
+              m.content = chrome;
+              m.setAttribute('content', chrome);
             }
           }
           var am = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
@@ -140,6 +142,7 @@
       }
       :root {
         --cockpit-bg: #0b0d11;
+        --cockpit-chrome: #12151c;
         --cockpit-primary: #3b82f6;
         --cockpit-primary2: #60a5fa;
         --cockpit-wash: rgba(59, 130, 246, 0.11);
@@ -179,7 +182,7 @@
       }
       /* Keep header height constant on Android fullscreen (no transient safe-area-inset-top jump) */
       #cockpit-header {
-        background-color: var(--cockpit-bg, #0b0d11) !important;
+        background-color: var(--cockpit-chrome, #12151c) !important;
         padding-top: 8px !important;
         padding-left: 14px !important;
         padding-right: 14px !important;
@@ -239,7 +242,7 @@
         padding: 0;
         height: 100%;
         width: 100%;
-        background-color: var(--cockpit-bg, #0b0d11);
+        background-color: var(--cockpit-chrome, #12151c);
         -webkit-text-size-adjust: 100%;
         text-size-adjust: 100%;
         -webkit-font-smoothing: antialiased;
@@ -255,7 +258,7 @@
         bottom: 0;
         left: 0;
         font-family: 'Collapse', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        background-color: var(--cockpit-bg, #0b0d11);
+        background-color: var(--cockpit-chrome, #12151c);
         overflow: hidden;
         overscroll-behavior: none;
       }
@@ -299,7 +302,7 @@
         inset: 0;
         display: flex;
         flex-direction: column;
-        background-color: var(--cockpit-bg, #0b0d11);
+        background-color: var(--cockpit-chrome, #12151c);
         font-family: 'Collapse', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       }
       /* Automatically hide floating bottom tab bar and drop composer dock when mobile virtual keyboard is active */

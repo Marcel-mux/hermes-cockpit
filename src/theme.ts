@@ -404,6 +404,16 @@ export function getThemeColors(preset: ThemePresetId, isDark: boolean): ThemeCol
   return { ...base, ...ov };
 }
 
+/** Solid color matching the floating navbar pill (used for top title bar, html, and PWA theme-color). */
+export function getThemeChromeColor(preset: ThemePresetId, isDark: boolean): string {
+  if (!isDark) return '#fcfcfd';
+  const c = getThemeColors(preset, true);
+  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c.tabBarBg);
+  if (!m) return c.panel;
+  const toHex = (n: string) => Math.max(0, Math.min(255, parseInt(n, 10))).toString(16).padStart(2, '0');
+  return `#${toHex(m[1])}${toHex(m[2])}${toHex(m[3])}`;
+}
+
 // One disciplined concentric radius scale
 export const radius = { sm: 8, md: 11, lg: 16, xl: 22 };
 
@@ -422,6 +432,13 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
   const primaryBorder = hexToRgba(c.primary, isDark ? 0.30 : 0.22);
   // Keep #3b82f6 for text/icons (5.29:1 on #0b0d11) while solid white-ink buttons use #2563eb (5.17:1 AA).
   const primaryBtnBg = isDark && c.primary.toLowerCase() === '#3b82f6' ? '#2563eb' : c.primary;
+  // Solid navbar-matched color for the top title bar & chat header so they sync cleanly with the bottom navbar and cutout.
+  const navHexMatch = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c.tabBarBg);
+  const chromeBg = !isDark
+    ? '#fcfcfd'
+    : (navHexMatch
+        ? `#${[navHexMatch[1], navHexMatch[2], navHexMatch[3]].map((n) => Math.max(0, Math.min(255, parseInt(n, 10))).toString(16).padStart(2, '0')).join('')}`
+        : c.panel);
 
   // Smoked glass reserved for floating chrome ONLY (dock, composer, modals, bars)
   const chromeGlassWeb = Platform.OS === 'web'
@@ -541,7 +558,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
       paddingVertical: 8,
       borderBottomWidth: 1,
       borderColor: hairline,
-      backgroundColor: c.bg,
+      backgroundColor: chromeBg,
     },
     iconButton: { width: 32, height: 32, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent' },
     iconButtonHover: { backgroundColor: tonalHover },
@@ -841,7 +858,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
       justifyContent: 'space-between',
       borderBottomWidth: 1,
       borderColor: hairline,
-      backgroundColor: c.bg,
+      backgroundColor: chromeBg,
       zIndex: 20,
     },
     rowCenter: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 },
