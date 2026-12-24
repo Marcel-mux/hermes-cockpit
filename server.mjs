@@ -654,7 +654,7 @@ const server = http.createServer(async (req, res) => {
   }
 
 
-  // Dynamic Cyberpunk Voice Alert generation: /api/voice/announce?provider=...&model=...&reasoning=...
+  // Dynamic Voice Alert generation: /api/voice/announce?provider=...&model=...&reasoning=...
   if (pathname === '/api/voice/announce') {
     if (!(await requireDashboardAuth(req, res))) return;
     const sanitizeParam = (v) => String(v || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80);

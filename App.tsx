@@ -10,6 +10,7 @@ import { HermesRestClient, HermesRpcClient, normalizeBaseUrl, prepareConnectionP
 import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadThemePreset, saveThemePreset, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, loadDesktopSidebarHidden, saveDesktopSidebarHidden, TEXT_SCALE_EVENT } from './src/storage';
 import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, getThemeChromeColor, getThemeLiquidOrbs, isValidThemePreset, radius, shadow } from './src/theme';
 import { MarkdownView } from './src/MarkdownView';
+import { classifySubmitReceipt, evaluatePendingQueue } from './src/turnState';
 
 const ThemeContext = React.createContext<{
   colors: ThemeColors;
@@ -971,6 +972,9 @@ export default function App() {
     };
   }, [tab, settingsSubScreen, status, modelModalOpen, profileModalOpen, newProfileModalOpen, themePickerOpen]);
   const [switchingModel, setSwitchingModel] = useState(false);
+  const [modelPickerError, setModelPickerError] = useState('');
+  const [modelPickerNotice, setModelPickerNotice] = useState('');
+  const [pendingModelConfirm, setPendingModelConfirm] = useState<{ provider: string; model: string; confirm: string; message: string } | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<string>(REASONING_AUTO);
   const [streamingReasoning, setStreamingReasoning] = useState('');
   const sessionReasoningMapRef = useRef<Record<string, string>>({});
@@ -1038,32 +1042,88 @@ export default function App() {
 
   const openModelPicker = async () => {
     setModelSearchQuery('');
+    setModelPickerError('');
+    setModelPickerNotice('');
+    setPendingModelConfirm(null);
     setModelModalOpen(true);
     if (!rest) return;
     try {
       const opts = await rest.modelOptions();
       setModelOptions(opts);
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) {
+      const msg = safeText(e?.message || 'Failed to load model options.');
+      setModelPickerError(msg);
+      setError(msg);
+    }
   };
 
-  const selectModel = async (providerSlug: string, modelId: string) => {
+  const selectModel = async (providerSlug: string, modelId: string, confirmToken?: string) => {
     if (!rest) return;
     setSwitchingModel(true);
+    setModelPickerError('');
+    setModelPickerNotice('');
+    if (!confirmToken) setPendingModelConfirm(null);
     try {
       const rpc = rpcRef.current;
       let sid = activeRuntimeSession;
+      let snapshot: any = null;
       if (rpc && !sid && activeSession) {
         try {
-          const r: any = await resumeSessionHydrated(activeSession);
-          sid = safeText(r?.session_id || r?.runtime_session_id || r?.id);
+          snapshot = await resumeSessionHydrated(activeSession);
+          sid = safeText(snapshot?.session_id || snapshot?.runtime_session_id || snapshot?.id);
           if (sid) setActiveRuntimeSession(sid);
         } catch {}
       }
       if (rpc && sid) {
-        const res: any = await rpc.slashExec(sid, `/model ${modelId}`);
-        const out = safeText(res && (res.output || res.notice));
-        if (!/Model switched/i.test(out)) {
-          throw new Error(out || 'Failed to switch session model.');
+        // Newer Hermes Agent backends reject `/model` via `slash.exec` and require
+        // revision-fenced `session.mutate` (`operation: 'model'`).
+        let usedLegacyFallback = false;
+        try {
+          if (!snapshot || typeof snapshot.revision !== 'number' || typeof snapshot.execution_generation !== 'number') {
+            snapshot = await resumeSessionHydrated(sid);
+          }
+          if (typeof snapshot?.revision !== 'number' || typeof snapshot?.execution_generation !== 'number') {
+            throw new Error('method_missing_snapshot');
+          }
+          const payload: Record<string, any> = { model: modelId };
+          if (providerSlug) payload.provider = providerSlug;
+          if (confirmToken) payload.confirm = confirmToken;
+          const res: any = await rpc.mutateSession({
+            session_id: sid,
+            request_id: makeId(),
+            expected_revision: snapshot.revision,
+            expected_generation: snapshot.execution_generation,
+            operation: 'model',
+            payload,
+          });
+          if (res?.status === 'confirmation_required' && res?.confirm) {
+            setPendingModelConfirm({
+              provider: providerSlug,
+              model: modelId,
+              confirm: String(res.confirm),
+              message: safeText(res.confirm_message || 'This model selection requires confirmation.'),
+            });
+            return;
+          }
+          if (res?.status === 'deferred') {
+            setModelPickerNotice('Model switch queued for the next turn.');
+            setSessionModelInfo({ model: modelId, provider: providerSlug });
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+            return;
+          }
+          setPendingModelConfirm(null);
+        } catch (mutErr: any) {
+          const msg = safeText(mutErr?.message || '');
+          const isUnsupported = msg === 'method_missing_snapshot' || /method not found|-32601|unknown method|unsupported/i.test(msg);
+          if (!isUnsupported) throw mutErr;
+          usedLegacyFallback = true;
+        }
+        if (usedLegacyFallback) {
+          const res: any = await rpc.slashExec(sid, `/model ${modelId}`);
+          const out = safeText(res && (res.output || res.notice));
+          if (!/Model switched/i.test(out)) {
+            throw new Error(out || 'Failed to switch session model.');
+          }
         }
       } else {
         await rest.setModel(providerSlug, modelId);
@@ -1073,7 +1133,9 @@ export default function App() {
       setModelModalOpen(false);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (e: any) {
-      setError(e.message);
+      const msg = safeText(e?.message || 'Failed to switch model.');
+      setModelPickerError(msg);
+      setError(msg);
     } finally {
       setSwitchingModel(false);
     }
@@ -1082,6 +1144,7 @@ export default function App() {
   const selectReasoning = async (effort: string) => {
     if (!rest) return;
     setUpdatingReasoning(true);
+    setModelPickerError('');
     try {
       // 'auto' dikirim sebagai string kosong: backend menganggapnya "not set"
       // lalu provider/rute yang nentuin effort-nya. Kalau dikirim literal "auto",
@@ -1090,7 +1153,9 @@ export default function App() {
       setReasoningEffort(effort);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (e: any) {
-      setError(e.message);
+      const msg = safeText(e?.message || 'Failed to update reasoning effort.');
+      setModelPickerError(msg);
+      setError(msg);
     } finally {
       setUpdatingReasoning(false);
     }
@@ -1634,7 +1699,26 @@ export default function App() {
                 ) : null}
               </View>
 
-              {switchingModel ? <LoadingBlock label="Mengganti model…" compact /> : (
+              {modelPickerError ? (
+                <View style={{ backgroundColor: isDark ? 'rgba(239,68,68,0.14)' : 'rgba(220,38,38,0.08)', borderWidth: 1, borderColor: colors.bad, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 }}>
+                  <Text style={styles.error}>{modelPickerError}</Text>
+                </View>
+              ) : null}
+              {modelPickerNotice ? (
+                <View style={{ backgroundColor: isDark ? 'rgba(34,197,94,0.12)' : 'rgba(22,163,74,0.08)', borderWidth: 1, borderColor: colors.good, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 }}>
+                  <Text style={styles.success}>{modelPickerNotice}</Text>
+                </View>
+              ) : null}
+              {pendingModelConfirm ? (
+                <View style={{ backgroundColor: isDark ? 'rgba(245,158,11,0.12)' : 'rgba(217,119,6,0.08)', borderWidth: 1, borderColor: colors.warn, borderRadius: 12, padding: 12, gap: 8 }}>
+                  <Text style={{ color: colors.text, fontSize: 12, lineHeight: 17 }}>{pendingModelConfirm.message}</Text>
+                  <View style={styles.row}>
+                    <Button text="Cancel" secondary onPress={() => setPendingModelConfirm(null)} />
+                    <Button text="Confirm switch" icon="checkmark-outline" onPress={() => void selectModel(pendingModelConfirm.provider, pendingModelConfirm.model, pendingModelConfirm.confirm)} />
+                  </View>
+                </View>
+              ) : null}
+              {switchingModel ? <LoadingBlock label="Switching model…" compact /> : (
                 <ScrollView contentContainerStyle={{ gap: 10, paddingBottom: 24 }} showsVerticalScrollIndicator={false}>
                   {(() => {
                     const q = modelSearchQuery.trim().toLowerCase();
@@ -2073,7 +2157,7 @@ export function playVoiceAlert(
     const enabled = window.localStorage.getItem('hermes-mobile.voice-alert-enabled.v1') !== 'false';
     if (!enabled) return;
 
-    // 'streaming' is a quick cyberpunk SFX chime — play immediately in its own audio channel!
+    // 'streaming' is a quick audio SFX chime — play immediately in its own audio channel!
     if (type === 'streaming') {
       // Dedupe: jalur message.delta dan effect isResponding bisa menembak hampir
       // bersamaan untuk turn yang sama; satu chime per ~1.2s sudah cukup.
@@ -2359,10 +2443,13 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
   // Antrean: serahkan teks ke turn yang sedang jalan, atau batalkan admission-nya.
   const steerQueuedNow = async () => {
-    if (!queuedAdmission || !rpc) return;
+    const client = getRpc?.() || rpc;
+    if (!queuedAdmission || !client) return;
     const sid = activeRuntimeSession || activeSession;
     try {
-      await rpc.steerQueued(sid, queuedAdmission.admission_id);
+      await client.steerQueued(sid, queuedAdmission.admission_id);
+      clearQueuedProbe();
+      if (pendingSubmitRef.current?.admissionId === queuedAdmission.admission_id) pendingSubmitRef.current = null;
       setQueuedAdmission(null);
     } catch (e: any) {
       setErr(e?.message || 'Failed to steer queued message');
@@ -2370,10 +2457,13 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   };
 
   const cancelQueuedNow = async () => {
-    if (!queuedAdmission || !rpc) return;
+    const client = getRpc?.() || rpc;
+    if (!queuedAdmission || !client) return;
     const sid = activeRuntimeSession || activeSession;
     try {
-      await rpc.cancelQueued(sid, queuedAdmission.admission_id);
+      await client.cancelQueued(sid, queuedAdmission.admission_id);
+      clearQueuedProbe();
+      if (pendingSubmitRef.current?.admissionId === queuedAdmission.admission_id) pendingSubmitRef.current = null;
       setQueuedAdmission(null);
     } catch (e: any) {
       setErr(e?.message || 'Failed to cancel queued message');
@@ -2778,7 +2868,24 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   // Handle safety-timeout 'busy' 120s: WAJIB disimpan supaya bisa di-clear saat turn
   // benar-benar selesai (kalau tidak, thinking box mati sendiri di menit ke-2).
   const safetyBusyTimerRef = useRef<any>(null);
-  // Pesan yang diantre saat turn masih jalan (prompt.submit → status 'queued').
+  const queuedProbeTimerRef = useRef<any>(null);
+  const pendingSubmitRef = useRef<{ sessionId: string; admissionId: string; text: string; prevTurnStart: number; wasBusy: boolean } | null>(null);
+  const lastHandledSessionInfoRef = useRef<any>(null);
+  const lastClaimedAdmissionRef = useRef<string>('');
+  const clearQueuedProbe = useCallback(() => {
+    if (queuedProbeTimerRef.current) {
+      clearTimeout(queuedProbeTimerRef.current);
+      queuedProbeTimerRef.current = null;
+    }
+  }, []);
+  const armSafetyBusyTimer = useCallback(() => {
+    if (safetyBusyTimerRef.current) clearTimeout(safetyBusyTimerRef.current);
+    safetyBusyTimerRef.current = setTimeout(() => {
+      safetyBusyTimerRef.current = null;
+      setBusy(false);
+    }, 120000);
+  }, []);
+  // Pesan yang benar-benar mengantre di belakang turn aktif (terverifikasi session.info / prompt.receipt).
   const [queuedAdmission, setQueuedAdmission] = useState<{ admission_id: string; text: string } | null>(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
@@ -3190,6 +3297,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           }
           setBusy(false);
           setStreamingReasoning?.('');
+          clearQueuedProbe();
           setQueuedAdmission(null); // turn ditutup: antrean (kalau ada) akan jalan sendiri
           void syncMessages(0, true);
         } else {
@@ -3284,6 +3392,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         if (safetyBusyTimerRef.current) { clearTimeout(safetyBusyTimerRef.current); safetyBusyTimerRef.current = null; }
         setBusy(false);
         setStreamingReasoning?.('');
+        clearQueuedProbe();
         setQueuedAdmission(null);
         const timer = setTimeout(() => void syncMessages(0, true), 600);
         return () => clearTimeout(timer);
@@ -3293,7 +3402,65 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       // Reload drawer sessions list silently, NEVER clear busy mid-turn!
       loadSessionsRef.current?.(true, DRAWER_MIN_VISIBLE_SESSIONS, 'chats')?.catch?.(() => undefined);
     }
-  }, [events, syncMessages, activeSession, activeRuntimeSession, visibleMessages, runningSessionIds]);
+  }, [events, syncMessages, activeSession, activeRuntimeSession, visibleMessages, runningSessionIds, clearQueuedProbe]);
+
+  // Sinkronkan pil `Queued:` langsung dari snapshot `session.info.pending`.
+  // Hermes selalu insert admission baru sebagai 'queued' dulu (~20-40ms di sesi idle),
+  // jadi kita cuma tampilkan pil saat ada turn lain / queue_held, atau lewat probe 450ms.
+  useEffect(() => {
+    const infoEv = ((events || []) as HermesEvent[]).slice(0, 20).find(e => {
+      if (e.type !== 'session.info') return false;
+      if (!Array.isArray(e.payload?.pending)) return false;
+      return !e.session_id || e.session_id === activeSession || e.session_id === activeRuntimeSession;
+    });
+    if (!infoEv || infoEv === lastHandledSessionInfoRef.current) return;
+    lastHandledSessionInfoRef.current = infoEv;
+
+    const pendingList: any[] = infoEv.payload.pending;
+    const cand = pendingSubmitRef.current;
+    if (cand?.admissionId) {
+      const matchRow = pendingList.find((p: any) => String(p?.admission_id || '') === cand.admissionId);
+      if (matchRow && matchRow.status && matchRow.status !== 'queued') {
+        lastClaimedAdmissionRef.current = cand.admissionId;
+      }
+    }
+
+    const evaluation = evaluatePendingQueue({
+      pending: pendingList,
+      queueHeld: Boolean(infoEv.payload?.queue_held),
+      running: Boolean(infoEv.payload?.running),
+      wasBusyBeforeSubmit: cand?.wasBusy,
+      fallbackText: cand?.text,
+    });
+
+    if (evaluation.action === 'clear') {
+      clearQueuedProbe();
+      setQueuedAdmission(null);
+      if (cand && (!cand.sessionId || cand.sessionId === activeSession || cand.sessionId === activeRuntimeSession)) {
+        pendingSubmitRef.current = null;
+        armSafetyBusyTimer();
+      }
+      return;
+    }
+
+    if (evaluation.action === 'show' && evaluation.admission) {
+      clearQueuedProbe();
+      const otherActive = pendingList.some(
+        (p: any) =>
+          p?.admission_id &&
+          String(p.admission_id) !== evaluation.admission!.admission_id &&
+          (p.status === 'started' || p.status === 'unknown')
+      );
+      if (cand && cand.admissionId === evaluation.admission.admission_id) {
+        if (cand.sessionId && cand.prevTurnStart > 0 && (cand.wasBusy || otherActive)) {
+          turnStartTimesRef.current[cand.sessionId] = cand.prevTurnStart;
+        }
+        pendingSubmitRef.current = null;
+      }
+      setQueuedAdmission(evaluation.admission);
+    }
+    // 'defer': tunggu probe prompt.receipt (450ms) — jangan flash pil di sesi idle.
+  }, [events, activeSession, activeRuntimeSession, clearQueuedProbe, armSafetyBusyTimer]);
 
   const [allClear, setAllClear] = useState(false);
   const wasActiveRef = useRef(false);
@@ -3406,7 +3573,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     }
   }, [busy, syncMessages]);
 
-  // Cyberpunk voice alert for streaming start
+  // Voice alert for streaming start
   useEffect(() => {
     if (isResponding && !hasStreamedThisTurnRef.current && wasActiveRef.current && soundReadyRef.current) {
       hasStreamedThisTurnRef.current = true;
@@ -3418,6 +3585,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     return () => {
       if (allClearTimerRef.current) clearTimeout(allClearTimerRef.current);
       if (safetyBusyTimerRef.current) clearTimeout(safetyBusyTimerRef.current);
+      if (queuedProbeTimerRef.current) clearTimeout(queuedProbeTimerRef.current);
     };
   }, []);
 
@@ -3427,13 +3595,17 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     turnDoneRef.current = false;
     tailSigRef.current = { sig: '', hits: 0 };
     if (safetyBusyTimerRef.current) { clearTimeout(safetyBusyTimerRef.current); safetyBusyTimerRef.current = null; }
+    clearQueuedProbe();
+    pendingSubmitRef.current = null;
+    lastHandledSessionInfoRef.current = null;
+    lastClaimedAdmissionRef.current = '';
     setShowJumpToLatest(false);
     setQueuedAdmission(null);
     if (allClearTimerRef.current) {
       clearTimeout(allClearTimerRef.current);
       allClearTimerRef.current = null;
     }
-  }, [activeSession]);
+  }, [activeSession, clearQueuedProbe]);
 
   useEffect(() => {
     if (searchOpen) {
@@ -4084,6 +4256,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     }
     let storedSid = activeSession;
     let runtimeSid = activeRuntimeSession;
+    const wasBusyBeforeSubmit = busy;
     const prevTurnStart = storedSid ? (turnStartTimesRef.current[storedSid] || 0) : 0;
     setBusy(true); setErr('');
     // Tahan semua heuristik "turn selesai" sampai pesan user baru benar-benar
@@ -4193,23 +4366,64 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       // Prompt sudah diterima gateway: grace boleh lebih pendek, tapi tetap beri
       // ruang sampai baris user baru muncul di transcript.
       submitGraceUntilRef.current = Math.max(submitGraceUntilRef.current, Date.now() + 3000);
-      if (receipt?.status === 'queued' && receipt?.admission_id) {
-        // Turn masih berjalan: pesan masuk FIFO, bukan turn baru. Jangan sentuh busy,
-        // jangan pasang safety timer, dan KEMBALIKAN turnStart turn yang sedang jalan
-        // (kalau tidak, bukti selesai REST jadi salah turn).
-        if (storedSid && prevTurnStart) turnStartTimesRef.current[storedSid] = prevTurnStart;
-        setQueuedAdmission({ admission_id: String(receipt.admission_id), text: promptToSend });
+      const qDecision = classifySubmitReceipt({
+        status: receipt?.status,
+        admission_id: receipt?.admission_id,
+        wasBusyBeforeSubmit,
+      });
+      if (qDecision.isCandidate) {
+        const admissionId = String(receipt.admission_id);
+        clearQueuedProbe();
+        if (lastClaimedAdmissionRef.current === admissionId) {
+          // session.info sudah meng-claim admission ini sebelum response RPC pulang.
+          pendingSubmitRef.current = null;
+          armSafetyBusyTimer();
+          await refresh();
+          return;
+        }
+        const trackedSid = storedSid || runtimeSid;
+        pendingSubmitRef.current = {
+          sessionId: trackedSid,
+          admissionId,
+          text: promptToSend,
+          prevTurnStart,
+          wasBusy: wasBusyBeforeSubmit,
+        };
+        if (qDecision.showImmediately) {
+          // Turn lain memang sedang jalan: pulihkan turnStart turn aktif & jangan ganggu safety timer-nya.
+          if (storedSid && prevTurnStart) turnStartTimesRef.current[storedSid] = prevTurnStart;
+          setQueuedAdmission({ admission_id: admissionId, text: promptToSend });
+          await refresh();
+          return;
+        }
+        // Sesi tampak idle: Hermes tetap return status 'queued' sebelum claim ~20-40ms.
+        // Pertahankan turnStart baru, pasang safety timer, dan cek ulang lewat prompt.receipt.
+        armSafetyBusyTimer();
+        const probeSid = runtimeSid || storedSid;
+        queuedProbeTimerRef.current = setTimeout(async () => {
+          queuedProbeTimerRef.current = null;
+          if (pendingSubmitRef.current?.admissionId !== admissionId) return;
+          try {
+            const client = liveRpc();
+            if (!client?.connected || !probeSid) return;
+            const latest: any = await client.promptReceipt(probeSid, admissionId);
+            if (pendingSubmitRef.current?.admissionId !== admissionId) return;
+            if (latest?.status === 'queued') {
+              if (storedSid && prevTurnStart) turnStartTimesRef.current[storedSid] = prevTurnStart;
+              setQueuedAdmission({ admission_id: admissionId, text: promptToSend });
+            }
+          } catch {}
+          if (pendingSubmitRef.current?.admissionId === admissionId) {
+            pendingSubmitRef.current = null;
+          }
+        }, 450);
         await refresh();
         return;
       }
+      clearQueuedProbe();
+      pendingSubmitRef.current = null;
       await refresh();
-      // Safety timeout: auto-clear busy kalau tak ada kabar sama sekali setelah 120s.
-      // Handle-nya disimpan supaya bisa di-clear begitu turn benar-benar selesai.
-      if (safetyBusyTimerRef.current) clearTimeout(safetyBusyTimerRef.current);
-      safetyBusyTimerRef.current = setTimeout(() => {
-        safetyBusyTimerRef.current = null;
-        setBusy(false);
-      }, 120000);
+      armSafetyBusyTimer();
     } catch(e:any){
       setErr(e.message);
       // Tandai bubble user yang gagal terkirim supaya jelas & bisa di-retry,

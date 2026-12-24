@@ -108,3 +108,96 @@ export function deriveTurnState(input: TurnInputs): TurnState {
 
   return { phase, terminated, streaming, working, thinking, processing, busyOrActive, remote, label };
 }
+
+export type PendingAdmissionLike = {
+  admission_id?: string | null;
+  status?: string | null;
+  steering?: boolean | null;
+  text?: string | null;
+};
+
+export type SubmitReceiptDecision = {
+  /** Perlu dipantau sebagai kandidat antrean (karena Hermes selalu insert 'queued' dulu). */
+  isCandidate: boolean;
+  /** True hanya kalau dikirim saat turn lain memang sudah berjalan. */
+  showImmediately: boolean;
+};
+
+/**
+ * Klasifikasikan receipt dari `prompt.submit`.
+ *
+ * Di Hermes unified runtime, AdmissionRepository.admit() SELALU memasukkan
+ * baris baru dengan status 'queued' sebelum worker `_schedule_admitted`
+ * meng-claim-nya ~20-40ms kemudian — bahkan saat sesi sedang idle. Jadi
+ * `status === 'queued'` saja bukan bukti antrean nyata.
+ */
+export function classifySubmitReceipt(input: {
+  status?: string | null;
+  admission_id?: string | null;
+  wasBusyBeforeSubmit: boolean;
+}): SubmitReceiptDecision {
+  const id = input.admission_id ? String(input.admission_id) : '';
+  if (input.status !== 'queued' || !id) {
+    return { isCandidate: false, showImmediately: false };
+  }
+  return {
+    isCandidate: true,
+    showImmediately: Boolean(input.wasBusyBeforeSubmit),
+  };
+}
+
+export type QueueEvaluation = {
+  /**
+   * 'show'  = benar-benar mengantre di belakang turn lain / ditahan → tampilkan pil.
+   * 'defer' = cuma 1 baris 'queued' di sesi tampak idle → tunggu konfirmasi / claim.
+   * 'clear' = tidak ada baris 'queued' non-steering → sembunyikan pil.
+   */
+  action: 'show' | 'defer' | 'clear';
+  admission: { admission_id: string; text: string } | null;
+  behindActiveTurn: boolean;
+};
+
+/**
+ * Evaluasi `payload.pending` dari event `session.info` untuk menentukan apakah
+ * pil `Queued:` layak tampil, ditahan sebentar, atau disembunyikan.
+ */
+export function evaluatePendingQueue(input: {
+  pending: PendingAdmissionLike[] | null | undefined;
+  queueHeld?: boolean;
+  running?: boolean;
+  wasBusyBeforeSubmit?: boolean;
+  fallbackText?: string;
+}): QueueEvaluation {
+  const list = Array.isArray(input.pending) ? input.pending : [];
+  const queuedRows = list.filter(
+    (p): p is PendingAdmissionLike & { admission_id: string } =>
+      p?.status === 'queued' && !p?.steering && Boolean(p?.admission_id)
+  );
+  if (queuedRows.length === 0) {
+    return { action: 'clear', admission: null, behindActiveTurn: false };
+  }
+  const head = queuedRows[0];
+  const admission = {
+    admission_id: String(head.admission_id),
+    text: String(head.text || input.fallbackText || ''),
+  };
+  const otherActive = list.some(
+    (p) =>
+      p?.admission_id &&
+      String(p.admission_id) !== admission.admission_id &&
+      (p.status === 'started' || p.status === 'unknown')
+  );
+  const multipleQueued = queuedRows.length > 1;
+  const behindActiveTurn = Boolean(
+    otherActive ||
+      multipleQueued ||
+      input.queueHeld ||
+      input.running ||
+      input.wasBusyBeforeSubmit
+  );
+  return {
+    action: behindActiveTurn ? 'show' : 'defer',
+    admission,
+    behindActiveTurn,
+  };
+}

@@ -530,7 +530,7 @@ export function createStyles(c: ThemeColors, isDark: boolean, isDesktop = false)
     knobOn: { transform: [{ translateX: 18 }] },
     loading: { borderWidth: 1, borderColor: c.stroke, backgroundColor: c.card, borderRadius: radius.lg, padding: 22, gap: 10, alignItems: 'center', justifyContent: 'center', ...cardSurfaceWeb },
     chatRoot: { flex: 1 },
-    // Floating frosted-glass capsule matching composerDock & bottom tab bar (aligned to content edges)
+    // Floating frosted-glass capsule matching composerDock (aligned to content edges)
     chatTopBar: {
       flexDirection: 'row',
       alignItems: 'center',

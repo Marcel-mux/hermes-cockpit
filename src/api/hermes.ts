@@ -492,6 +492,10 @@ export class HermesRpcClient {
     return this.request<{ admission_id?: string; status?: 'queued' | 'started' | 'unknown' | 'terminal' }>(
       'prompt.submit', this.withProfile({ session_id, text, submission_id: id }));
   }
+  promptReceipt(session_id: string, admission_id: string) {
+    return this.request<{ admission_id?: string; status?: 'queued' | 'started' | 'unknown' | 'terminal'; outcome?: string | null }>(
+      'prompt.receipt', this.withProfile({ session_id, admission_id }), 10000);
+  }
   // Admission yang masih `queued` bisa di-steer ke turn berjalan atau dibatalkan.
   steerQueued(session_id: string, admission_id: string) {
     return this.request('prompt.steer_queued', this.withProfile({ session_id, admission_id }));
@@ -506,6 +510,29 @@ export class HermesRpcClient {
     const isCompress = /^\/(?:compress|compact)\b/i.test(command.trim());
     const timeoutMs = isCompress ? 180000 : 60000;
     return this.request<any>('slash.exec', this.withProfile({ session_id, command }), timeoutMs);
+  }
+  // Session-scoped mutation: pass `profile` via `withProfile` so host-scoped WS relays
+  // route to the target profile authority; the authority strips `profile` before
+  // validating SessionMutateParams (`session.mutate` is in `_PROFILE_IMPLICIT`).
+  mutateSession(params: {
+    session_id: string;
+    request_id: string;
+    expected_revision: number;
+    expected_generation?: number;
+    operation: string;
+    payload: Record<string, any>;
+  }) {
+    const body: Record<string, any> = {
+      session_id: params.session_id,
+      request_id: params.request_id,
+      expected_revision: params.expected_revision,
+      operation: params.operation,
+      payload: params.payload,
+    };
+    if (params.expected_generation !== undefined && params.expected_generation !== null) {
+      body.expected_generation = params.expected_generation;
+    }
+    return this.request<any>('session.mutate', this.withProfile(body), 60000);
   }
   interrupt(session_id: string) { return this.request('session.interrupt', this.withProfile({ session_id })); }
   approval(session_id: string, choice: 'once' | 'deny' | 'session' | 'always', prompt_id?: string, execution_generation?: number) {

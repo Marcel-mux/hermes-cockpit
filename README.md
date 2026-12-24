@@ -44,7 +44,7 @@ While Hermes Agent provides CLI and desktop dashboard interfaces, **Hermes Cockp
  └────────────────────────────────────────────────────────┘
 ```
 
-> On **mobile** (`< 960px`), the floating bottom tab bar has been removed for a cleaner chat view — **Chat, Log, Pulse, and Settings** live in the sticky bottom navigation of the slide-out side drawer (`≡`).  
+> On **mobile** (`< 960px`), **Chat, Log, Pulse, and Settings** live in the sticky bottom navigation of the slide-out side drawer (`≡`), keeping the chat view distraction-free.  
 > On **desktop** (`>= 960px`), a collapsible left sidebar (`Ctrl+B` / `Cmd+B`) houses navigation, profile switching, search (`Ctrl+K` / `Cmd+K`), and session history.
 
 ---
@@ -53,7 +53,7 @@ While Hermes Agent provides CLI and desktop dashboard interfaces, **Hermes Cockp
 
 - **Clean Smoked-Glass Design & 8 Theme Presets**: Calm obsidian/graphite dark mode and soft neutral light mode with WCAG AA contrast across all 16 combinations: *Hermes*, *Lime*, *Blush*, *Lagoon*, *Neon*, *Ember*, *Horizon*, and *Ultraviolet*.
 - **Fullscreen PWA Experience**: Installs as **Hermes Cockpit** (`display: "fullscreen"`) on Android and iOS with dynamic `theme-color` sync matched to the header/navbar, cutout-safe header & drawer alignment, and resume-safe status bar handling.
-- **Custom Original Brand Suite**: Original retro monochrome manga-ink **Pilot Headset + Dark Manga Shades** mascot inspired by Nous Girl on a seamless frosted slate-cobalt glass plate (`icon-512`, `icon-192`, `icon-maskable-*`, `apple-touch-icon`, multi-size `favicon.ico`, and `web/logo.svg`).
+- **Custom Original Brand Suite**: Original high-contrast monochrome ink **Pilot Headset + Dark Manga Shades** mascot inspired by Nous Girl on a seamless frosted slate-cobalt glass plate (`icon-512`, `icon-192`, `icon-maskable-*`, `apple-touch-icon`, multi-size `favicon.ico`, and `web/logo.svg`).
 - **Streamlined Mobile Drawer Navigation**: Clean chat-first mobile viewport with **Chat**, **Log**, **Pulse**, and **Settings** tucked neatly inside the side drawer (accessible from `≡` on every top-level screen).
 - **Smooth GPU-Composited Motion**: Unified enter/exit modal, bottom sheet, and drawer transitions (`SmoothModal`) with global `Escape` stack and swipe-lock, sliding pill indicators (`SlidingThumb`) on **Reasoning effort** and segmented controls, smooth toggle switches, and GPU streaming bubble entrances. Respects `prefers-reduced-motion`.
 - **Real-Time WebSocket Streaming & Reasoning**: Instant token streaming, optimistic reconnects, FIFO queued prompt controls (`Send now` / `Cancel`), and collapsible thought process accordions.

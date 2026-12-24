@@ -8,7 +8,7 @@
 //  4. delta dari turn lama dianggap streaming turn baru
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { deriveTurnState } = require('../.tmp-tests/turnState.js');
+const { deriveTurnState, classifySubmitReceipt, evaluatePendingQueue } = require('../.tmp-tests/turnState.js');
 
 const NOW = 1_700_000_000_000;
 const TURN_START = NOW - 5_000;
@@ -165,4 +165,109 @@ test('stream window bisa dikonfigurasi (dipakai untuk tuning)', () => {
   assert.equal(s.streaming, false);
   const s2 = deriveTurnState(base({ lastDeltaAt: NOW - 900, streamWindowMs: 1_000 }));
   assert.equal(s2.streaming, true);
+});
+
+// Regression tests untuk bug pil `Queued:` palsu di sesi idle (Hermes selalu
+// insert baris admission sebagai 'queued' dulu sebelum claim ~20-40ms kemudian).
+
+test('receipt queued saat sesi idle → kandidat saja, JANGAN langsung tampilkan pil', () => {
+  const d = classifySubmitReceipt({
+    status: 'queued',
+    admission_id: 'adm-1',
+    wasBusyBeforeSubmit: false,
+  });
+  assert.deepEqual(d, { isCandidate: true, showImmediately: false });
+});
+
+test('receipt queued saat turn lain memang jalan → tampilkan pil segera', () => {
+  const d = classifySubmitReceipt({
+    status: 'queued',
+    admission_id: 'adm-2',
+    wasBusyBeforeSubmit: true,
+  });
+  assert.deepEqual(d, { isCandidate: true, showImmediately: true });
+});
+
+test('receipt non-queued atau tanpa admission_id → bukan kandidat antrean', () => {
+  assert.deepEqual(
+    classifySubmitReceipt({ status: 'started', admission_id: 'adm-3', wasBusyBeforeSubmit: true }),
+    { isCandidate: false, showImmediately: false }
+  );
+  assert.deepEqual(
+    classifySubmitReceipt({ status: 'queued', admission_id: '', wasBusyBeforeSubmit: true }),
+    { isCandidate: false, showImmediately: false }
+  );
+});
+
+test('session.info: 1 baris queued di sesi idle → defer (jangan flash pil)', () => {
+  const r = evaluatePendingQueue({
+    pending: [{ admission_id: 'a1', status: 'queued', steering: false, text: 'Halo' }],
+    queueHeld: false,
+    running: false,
+    wasBusyBeforeSubmit: false,
+  });
+  assert.equal(r.action, 'defer');
+  assert.equal(r.behindActiveTurn, false);
+  assert.deepEqual(r.admission, { admission_id: 'a1', text: 'Halo' });
+});
+
+test('session.info: setelah di-claim (status started) → clear pil', () => {
+  const r = evaluatePendingQueue({
+    pending: [{ admission_id: 'a1', status: 'started', steering: false, text: 'Halo' }],
+    running: true,
+  });
+  assert.equal(r.action, 'clear');
+  assert.equal(r.admission, null);
+});
+
+test('session.info: ada turn lain started + baris baru queued → show immediately', () => {
+  const r = evaluatePendingQueue({
+    pending: [
+      { admission_id: 'a1', status: 'started', steering: false, text: 'Turn 1' },
+      { admission_id: 'a2', status: 'queued', steering: false, text: 'Turn 2' },
+    ],
+    running: true,
+  });
+  assert.equal(r.action, 'show');
+  assert.equal(r.behindActiveTurn, true);
+  assert.deepEqual(r.admission, { admission_id: 'a2', text: 'Turn 2' });
+});
+
+test('session.info: queueHeld true atau >1 queued → show FIFO head', () => {
+  const held = evaluatePendingQueue({
+    pending: [{ admission_id: 'a1', status: 'queued', text: 'Tertahan' }],
+    queueHeld: true,
+  });
+  assert.equal(held.action, 'show');
+  assert.deepEqual(held.admission, { admission_id: 'a1', text: 'Tertahan' });
+
+  const multi = evaluatePendingQueue({
+    pending: [
+      { admission_id: 'a1', status: 'queued', text: 'Pertama' },
+      { admission_id: 'a2', status: 'queued', text: 'Kedua' },
+    ],
+  });
+  assert.equal(multi.action, 'show');
+  assert.deepEqual(multi.admission, { admission_id: 'a1', text: 'Pertama' });
+});
+
+test('session.info: baris steering tidak dianggap antrean FIFO', () => {
+  const r = evaluatePendingQueue({
+    pending: [
+      { admission_id: 'a1', status: 'started', text: 'Jalan' },
+      { admission_id: 'a2', status: 'queued', steering: true, text: 'Steer' },
+    ],
+    running: true,
+  });
+  assert.equal(r.action, 'clear');
+});
+
+test('session.info: fallbackText dipakai jika pending item tanpa text', () => {
+  const r = evaluatePendingQueue({
+    pending: [{ admission_id: 'a1', status: 'queued' }],
+    running: true,
+    fallbackText: 'Prompt lokal',
+  });
+  assert.equal(r.action, 'show');
+  assert.deepEqual(r.admission, { admission_id: 'a1', text: 'Prompt lokal' });
 });

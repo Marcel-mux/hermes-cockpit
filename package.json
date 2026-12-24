@@ -2,7 +2,7 @@
   "name": "hermes-cockpit",
   "version": "1.0.0",
   "private": false,
-  "description": "Hermes Cockpit — A retro-tech, mobile-first PWA cockpit and dashboard client for Hermes Agent.",
+  "description": "Hermes Cockpit — A clean smoked-glass, mobile-first PWA client and control center for Hermes Agent.",
   "main": "node_modules/expo/AppEntry.js",
   "repository": {
     "type": "git",
@@ -15,7 +15,7 @@
     "cockpit",
     "pwa",
     "react-native-web",
-    "cyberpunk"
+    "smoked-glass"
   ],
   "author": "Marcel-mux",
   "license": "MIT",

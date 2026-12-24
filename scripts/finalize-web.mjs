@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Writes dist/index.html from web/index.template.html, pointing it at the newest
 // exported JS bundle. The Expo export emits a bare index.html, so the PWA shell
-// (fonts, manifest, service worker, icons, zoom) has to be re-applied after every build.
+// (fonts, manifest, service worker, icons) has to be re-applied after every build.
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
