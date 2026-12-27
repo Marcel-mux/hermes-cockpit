@@ -167,7 +167,7 @@ function precompressAssets() {
 precompressAssets();
 
 // ---------------------------------------------------------------------------
-// /api/active-sessions: reuse one read-only handle + 1s TTL cache so the client
+// /api/active-sessions: reuse one read-only handle so the client
 // poll does not reopen SQLite on every hit.
 // ---------------------------------------------------------------------------
 let activeDb = null;
@@ -185,8 +185,9 @@ async function get9RouterTelemetryPayload() {
     return JSON.stringify({ available: false });
   }
 
+  let db;
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true });
 
     // 1. Today usage from usageDaily
     const todayStr = new Date().toISOString().slice(0, 10);
@@ -228,6 +229,7 @@ async function get9RouterTelemetryPayload() {
     // 3. Provider Connections
     const allConns = db.prepare('SELECT id, provider, name, email, isActive FROM providerConnections').all();
     db.close();
+    db = undefined;
 
     // Compute CLI token for 9Router API
     let cliToken = '';
@@ -275,16 +277,15 @@ async function get9RouterTelemetryPayload() {
     // Antigravity (5hr and weekly)
     const agAll = allConns.filter(c => c.provider === 'antigravity');
     const agActive = agAll.filter(c => c.isActive === 1);
-    let ag5hSum = 0, agWeeklySum = 0, agCount = 0;
+    let ag5hSum = 0, agWeeklySum = 0, ag5hCount = 0, agWeeklyCount = 0;
     let ag5hReset = null, agWeeklyReset = null;
     for (const c of agActive) {
       const q = quotaMap[c.id]?.quotas;
       if (!q) continue;
-      agCount++;
-      const s5 = q.gemini_session?.remainingPercentage ?? q.claude_gpt_session?.remainingPercentage ?? 100;
-      const sw = q.gemini_weekly?.remainingPercentage ?? q.claude_gpt_weekly?.remainingPercentage ?? 100;
-      ag5hSum += s5;
-      agWeeklySum += sw;
+      const s5 = q.gemini_session?.remainingPercentage ?? q.claude_gpt_session?.remainingPercentage;
+      const sw = q.gemini_weekly?.remainingPercentage ?? q.claude_gpt_weekly?.remainingPercentage;
+      if (Number.isFinite(s5)) { ag5hSum += s5; ag5hCount++; }
+      if (Number.isFinite(sw)) { agWeeklySum += sw; agWeeklyCount++; }
       const r5 = q.gemini_session?.resetAt || q.claude_gpt_session?.resetAt;
       const rw = q.gemini_weekly?.resetAt || q.claude_gpt_weekly?.resetAt;
       ag5hReset = minDate(ag5hReset, r5);
@@ -293,9 +294,9 @@ async function get9RouterTelemetryPayload() {
     const antigravity = {
       total: agAll.length,
       active: agActive.length,
-      limit5h: agCount > 0 ? Math.round(ag5hSum / agCount) : 100,
+      limit5h: ag5hCount > 0 ? Math.round(ag5hSum / ag5hCount) : null,
       limit5hReset: ag5hReset,
-      limitWeekly: agCount > 0 ? Math.round(agWeeklySum / agCount) : 100,
+      limitWeekly: agWeeklyCount > 0 ? Math.round(agWeeklySum / agWeeklyCount) : null,
       limitWeeklyReset: agWeeklyReset
     };
 
@@ -331,13 +332,13 @@ async function get9RouterTelemetryPayload() {
       monthly: {
         used: Math.round(cbMonthlyUsed),
         total: Math.round(cbMonthlyTotal),
-        remainingPct: cbMonthlyTotal > 0 ? Math.round(((cbMonthlyTotal - cbMonthlyUsed) / cbMonthlyTotal) * 100) : 100,
+        remainingPct: cbMonthlyTotal > 0 ? Math.round(((cbMonthlyTotal - cbMonthlyUsed) / cbMonthlyTotal) * 100) : null,
         resetAt: cbMonthlyReset
       },
       bonus: {
         used: Math.round(cbBonusUsed),
         total: Math.round(cbBonusTotal),
-        remainingPct: cbBonusTotal > 0 ? Math.round(((cbBonusTotal - cbBonusUsed) / cbBonusTotal) * 100) : 100,
+        remainingPct: cbBonusTotal > 0 ? Math.round(((cbBonusTotal - cbBonusUsed) / cbBonusTotal) * 100) : null,
         resetAt: cbBonusReset
       }
     };
@@ -363,14 +364,14 @@ async function get9RouterTelemetryPayload() {
       credits: {
         used: qoderUsed,
         total: qoderTotal,
-        remainingPct: qoderTotal > 0 ? Math.round(((qoderTotal - qoderUsed) / qoderTotal) * 100) : 100,
+        remainingPct: qoderTotal > 0 ? Math.round(((qoderTotal - qoderUsed) / qoderTotal) * 100) : null,
         resetAt: qoderReset
       }
     };
 
     const data = {
       available: true,
-      port: 20128,
+      port: Number(new URL(NINEROUTER_URL).port) || (NINEROUTER_URL.startsWith('https:') ? 443 : 80),
       today,
       recentRequests,
       quotas: {
@@ -385,23 +386,31 @@ async function get9RouterTelemetryPayload() {
     return jsonStr;
   } catch (e) {
     return JSON.stringify({ available: false, error: e.message });
+  } finally {
+    db?.close();
   }
 }
 
-function activeSessionsPayload(prof = DEFAULT_COCKPIT_PROFILE) {
+// Match Hermes profile IDs. A missing named profile must never read the default DB.
+function profileDatabase(profile) {
+  const name = (profile || DEFAULT_COCKPIT_PROFILE).trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) return null;
+  const base = name === 'default' ? HERMES_HOME : path.join(HERMES_HOME, 'profiles', name);
+  const dbPath = path.join(base, 'state.db');
+  return fs.existsSync(dbPath) ? dbPath : null;
+}
+
+function activeSessionsPayload(profile) {
   const now = Date.now();
-  const dbPath = prof === 'default'
-    ? path.join(HERMES_HOME, 'state.db')
-    : (fs.existsSync(path.join(HERMES_HOME, `profiles/${prof}/state.db`))
-        ? path.join(HERMES_HOME, `profiles/${prof}/state.db`)
-        : path.join(HERMES_HOME, 'state.db'));
-  if (!fs.existsSync(dbPath)) {
+  const dbPath = profileDatabase(profile);
+  if (!dbPath) {
     return '{"active":[],"leases":[]}';
   }
   try {
     if (!activeDb || activeDbPath !== dbPath) {
+      const nextDb = new DatabaseSync(dbPath, { readOnly: true });
       try { activeDb?.close(); } catch {}
-      activeDb = new DatabaseSync(dbPath, { readOnly: true });
+      activeDb = nextDb;
       activeDbPath = dbPath;
     }
     const rows = activeDb.prepare('SELECT conversation_id, acquired_at FROM session_turn_leases WHERE expires_at > ?').all(now / 1000);
@@ -483,9 +492,9 @@ const server = http.createServer(async (req, res) => {
   res.on('error', () => {});
   req.on('error', () => {});
 
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  let pathname;
+  let url, pathname;
   try {
+    url = new URL(req.url, 'http://localhost');
     pathname = decodeURIComponent(url.pathname);
   } catch {
     res.writeHead(400, { ...baseHeaders(), 'Content-Type': 'text/plain' });
@@ -553,50 +562,14 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/session-context') {
     if (!(await requireDashboardAuth(req, res))) return;
-    let prof = url.searchParams.get('profile') || DEFAULT_COCKPIT_PROFILE;
-    if (prof === 'undefined' || prof === 'null' || !prof) {
-      prof = DEFAULT_COCKPIT_PROFILE;
-    }
+    const dbPath = profileDatabase(url.searchParams.get('profile'));
     const sid = (url.searchParams.get('session_id') || '').trim();
-    
-    const resolveDbPaths = () => {
-      const paths = [];
-      if (prof !== 'default' && fs.existsSync(path.join(HERMES_HOME, `profiles/${prof}/state.db`))) {
-        paths.push(path.join(HERMES_HOME, `profiles/${prof}/state.db`));
-      }
-      if (fs.existsSync(path.join(HERMES_HOME, `profiles/${DEFAULT_COCKPIT_PROFILE}/state.db`))) {
-        const p = path.join(HERMES_HOME, `profiles/${DEFAULT_COCKPIT_PROFILE}/state.db`);
-        if (!paths.includes(p)) paths.push(p);
-      }
-      if (fs.existsSync(path.join(HERMES_HOME, 'state.db'))) {
-        const p = path.join(HERMES_HOME, 'state.db');
-        if (!paths.includes(p)) paths.push(p);
-      }
-      return paths;
-    };
-
-    const dbs = resolveDbPaths();
-    if (!dbs.length || !sid) {
-      const emptyPayload = JSON.stringify({ used: 0, total: 1048576, pct: 0, model: '' });
-      res.writeHead(200, {
-        ...baseHeaders(),
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(emptyPayload),
-        'Cache-Control': 'no-store'
-      });
-      res.end(req.method === 'HEAD' ? undefined : emptyPayload);
-      return;
-    }
-
+    let db;
     try {
-      let row = null;
-      for (const p of dbs) {
-        try {
-          const db = new DatabaseSync(p, { readOnly: true });
-          row = db.prepare('SELECT model, model_config FROM sessions WHERE id = ? OR session_key = ?').get(sid, sid);
-          db.close();
-          if (row) break;
-        } catch {}
+      let row;
+      if (dbPath && sid) {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        row = db.prepare('SELECT model, model_config FROM sessions WHERE id = ? OR session_key = ?').get(sid, sid);
       }
       let used = 0;
       let model = '';
@@ -618,7 +591,7 @@ const server = http.createServer(async (req, res) => {
       else total = 1000000;
 
       const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
-      const payload = JSON.stringify({ used, total, pct, model });
+      const payload = JSON.stringify({ available: Boolean(row), used, total: row ? total : 0, pct, model });
       res.writeHead(200, {
         ...baseHeaders(),
         'Content-Type': 'application/json',
@@ -627,7 +600,7 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(req.method === 'HEAD' ? undefined : payload);
     } catch (err) {
-      const errPayload = JSON.stringify({ used: 0, total: 1048576, pct: 0, error: err.message });
+      const errPayload = JSON.stringify({ available: false, used: 0, total: 0, pct: 0, model: '' });
       res.writeHead(200, {
         ...baseHeaders(),
         'Content-Type': 'application/json',
@@ -635,6 +608,8 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-store'
       });
       res.end(req.method === 'HEAD' ? undefined : errPayload);
+    } finally {
+      db?.close();
     }
     return;
   }
@@ -769,13 +744,13 @@ const server = http.createServer(async (req, res) => {
     const profileAppended = pathname.startsWith('/api') && !url.searchParams.has('profile');
     if (profileAppended) {
       const sep = targetPath.includes('?') ? '&' : '?';
-      targetPath = `${targetPath}${sep}profile=${DEFAULT_COCKPIT_PROFILE}`;
+      targetPath = `${targetPath}${sep}profile=${encodeURIComponent(DEFAULT_COCKPIT_PROFILE)}`;
     }
 
     // PATCH /api/sessions/{id} (rename) baca profile dari BODY, bukan query — jadi
     // auto-scope di atas nggak kepakai dan backend balas 404 not_found. Sisipkan juga
     // ke body biar rename (dan flag sidebar lain) jalan dari Cockpit.
-    const needsBodyProfile = profileAppended && req.method === 'PATCH' && /^\/api\/sessions\/[^/]+\/?$/.test(pathname);
+    const needsBodyProfile = req.method === 'PATCH' && /^\/api\/sessions\/[^/]+\/?$/.test(pathname);
 
     const onProxyResponse = (proxyRes) => {
       proxyRes.on('error', () => { try { res.destroy(); } catch {} });
@@ -847,17 +822,30 @@ const server = http.createServer(async (req, res) => {
 
     if (needsBodyProfile) {
       const chunks = [];
-      req.on('data', (c) => chunks.push(c));
+      let size = 0;
+      req.on('data', c => {
+        size += c.length;
+        if (size > 1024 * 1024) {
+          if (!res.headersSent) {
+            res.writeHead(413, { ...baseHeaders(), 'Content-Type': 'text/plain' });
+            res.end('Payload too large');
+          }
+          return;
+        }
+        chunks.push(c);
+      });
       req.on('end', () => {
+        if (res.headersSent) return;
         let body = Buffer.concat(chunks).toString('utf8');
         try {
           const parsed = JSON.parse(body || '{}');
           if (parsed && typeof parsed === 'object' && !parsed.profile) {
-            parsed.profile = DEFAULT_COCKPIT_PROFILE;
+            parsed.profile = url.searchParams.get('profile') || DEFAULT_COCKPIT_PROFILE;
             body = JSON.stringify(parsed);
           }
         } catch { /* body bukan JSON: kirim apa adanya */ }
         const buf = Buffer.from(body, 'utf8');
+        delete proxyHeaders['transfer-encoding'];
         startProxy({ ...proxyHeaders, 'content-length': String(buf.length) }, buf);
       });
       return;
@@ -891,9 +879,20 @@ server.on('upgrade', (req, socket, head) => {
   });
 
   let wsUrl = req.url;
-  if (!wsUrl.includes('profile=')) {
+  let target;
+  try {
+    target = new URL(wsUrl, 'http://localhost');
+  } catch {
+    socket.destroy();
+    return;
+  }
+  if (target.pathname !== '/api/ws') {
+    socket.destroy();
+    return;
+  }
+  if (!target.searchParams.has('profile')) {
     const sep = wsUrl.includes('?') ? '&' : '?';
-    wsUrl = `${wsUrl}${sep}profile=${DEFAULT_COCKPIT_PROFILE}`;
+    wsUrl = `${wsUrl}${sep}profile=${encodeURIComponent(DEFAULT_COCKPIT_PROFILE)}`;
   }
 
   const proxySocket = net.connect(BACKEND_PORT, BACKEND_HOST, () => {
@@ -938,5 +937,5 @@ process.on('unhandledRejection', (err) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Hermes Mobile Cockpit running at http://${HOST}:${PORT}`);
+  console.log(`Hermes Mobile Cockpit running at http://${HOST}:${server.address().port}`);
 });

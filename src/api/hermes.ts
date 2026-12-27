@@ -31,10 +31,11 @@ export function normalizeBaseUrl(url: string): string {
   return `http://${trimmed}`;
 }
 
-export function buildWsUrl(baseUrl: string, token: string): string {
+export function buildWsUrl(baseUrl: string, token: string, profile?: string): string {
   const url = new URL(`${normalizeBaseUrl(baseUrl)}/api/ws`);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('token', token);
+  if (profile) url.searchParams.set('profile', profile);
   return url.toString();
 }
 
@@ -46,9 +47,9 @@ export function buildWsTicketUrl(baseUrl: string, ticket: string, profile = 'her
   return url.toString();
 }
 
-export function buildWsUrlForProfile(profile: ConnectionProfile, activeProfile = 'hermes-cockpit'): string {
-  if (profile.wsTicket) return buildWsTicketUrl(profile.baseUrl, profile.wsTicket, profile.activeProfileName || activeProfile);
-  return buildWsUrl(profile.baseUrl, profile.token || '');
+export function buildWsUrlForProfile(profile: ConnectionProfile, activeProfile = profile.activeProfileName || 'hermes-cockpit'): string {
+  if (profile.wsTicket) return buildWsTicketUrl(profile.baseUrl, profile.wsTicket, activeProfile);
+  return buildWsUrl(profile.baseUrl, profile.token || '', activeProfile);
 }
 
 export function extractInjectedSessionToken(html: string): string {
@@ -77,6 +78,21 @@ async function readJsonOrText(res: Response): Promise<any> {
   try { return text ? JSON.parse(text) : null; } catch { return text; }
 }
 
+class DashboardError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+function dashboardError(res: Response, data: any) {
+  const detail = typeof data === 'string' ? data : data?.detail ?? data?.message ?? data?.error;
+  // A validation error can include the submitted value. Only show the message.
+  const description = Array.isArray(detail)
+    ? detail.map(item => item?.msg).filter(Boolean).join(' ')
+    : typeof detail === 'string' ? detail : detail?.message;
+  return new DashboardError(res.status, description || `${res.status} ${res.statusText}`.trim());
+}
+
 export class HermesRestClient {
   constructor(private profile: ConnectionProfile, public activeProfileName = 'hermes-cockpit') {}
 
@@ -101,7 +117,7 @@ export class HermesRestClient {
         ...(controller ? { signal: controller.signal } : {})
       });
       const data = await readJsonOrText(res);
-      if (!res.ok) throw new Error(typeof data === 'string' ? data : data?.detail || data?.message || `${res.status} ${res.statusText}`);
+      if (!res.ok) throw dashboardError(res, data);
       return data as T;
     } catch (err: any) {
       if (err?.name === 'AbortError') throw new Error(`timeout after ${Math.round(timeoutMs / 1000)}s: ${path}`);
@@ -124,34 +140,66 @@ export class HermesRestClient {
 
   systemStats() { return this.request<any>('/api/system/stats'); }
   router9Telemetry() { return this.request<any>('/api/9router/telemetry'); }
+  // Profile-scoped reads and writes must use the same authority as the socket.
+  private scoped<T>(path: string, options?: RequestInit, timeoutMs?: number) {
+    const separator = path.includes('?') ? '&' : '?';
+    const suffix = this.activeProfileName ? `${separator}profile=${encodeURIComponent(this.activeProfileName)}` : '';
+    return this.request<T>(path + suffix, options, timeoutMs);
+  }
+  activeSessions() {
+    return this.scoped<{ active: string[]; leases?: { session_id: string; acquired_at: number }[] }>('/api/active-sessions');
+  }
+  sessionContext(id: string) {
+    return this.scoped<{ available?: boolean; used: number; total: number; pct: number }>(`/api/session-context?session_id=${encodeURIComponent(id)}`);
+  }
   sessions(limit = 30, offset = 0, archived: 'exclude' | 'include' | 'only' = 'exclude', extraParams = '') {
     const extra = extraParams ? `&${extraParams}` : '';
-    const prof = this.activeProfileName ? `&profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<{sessions?: SessionSummary[]; total?: number; limit?: number; offset?: number} | SessionSummary[]>(`/api/sessions?limit=${limit}&offset=${offset}&archived=${archived}&order=recent${extra}${prof}`);
+    return this.scoped<{sessions?: SessionSummary[]; total?: number; limit?: number; offset?: number} | SessionSummary[]>(`/api/sessions?limit=${limit}&offset=${offset}&archived=${archived}&order=recent${extra}`);
   }
   sessionDetail(id: string) {
-    const prof = this.activeProfileName ? `?profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<any>(`/api/sessions/${encodeURIComponent(id)}${prof}`);
+    return this.scoped<any>(`/api/sessions/${encodeURIComponent(id)}`);
   }
   sessionMessages(id: string, limit = 500, order = 'latest') {
-    const prof = this.activeProfileName ? `&profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<any>(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${limit}&order=${order}${prof}`);
+    return this.scoped<any>(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${limit}&order=${order}`);
+  }
+  // Deduplicate concurrent reads per connection. Session IDs can repeat across profiles.
+  private transcripts = new Map<string, { at: number; data: any }>();
+  private pendingTranscripts = new Map<string, Promise<any>>();
+
+  async transcript(id: string, force = false) {
+    const cached = this.transcripts.get(id);
+    if (!force && cached && Date.now() - cached.at < 1500) return cached.data;
+    const pending = this.pendingTranscripts.get(id);
+    if (pending) return pending;
+    const job = this.sessionMessages(id);
+    this.pendingTranscripts.set(id, job);
+    try {
+      const data = await job;
+      const now = Date.now();
+      for (const [key, hit] of this.transcripts) {
+        if (now - hit.at >= 1500) this.transcripts.delete(key);
+      }
+      this.transcripts.set(id, { data, at: now });
+      return data;
+    } finally {
+      this.pendingTranscripts.delete(id);
+    }
   }
   // Latest rows only — cheap enough to poll for live "what is the agent doing".
   sessionTail(id: string, limit = 3) {
-    const prof = this.activeProfileName ? `&profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<any>(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${limit}&order=latest${prof}`);
+    return this.scoped<any>(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${limit}&order=latest`);
   }
   // Session writes are fenced by the backend: it refuses a PATCH without a
   // request id plus the revision/generation the client last saw, so read the
   // snapshot first and stamp the mutation with it.
   async renameSession(id: string, title: string) {
-    const snapshot = await this.request<any>(`/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`);
+    const snapshot = await this.scoped<any>(`/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`);
     const requestId = (globalThis as any)?.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    return this.request(`/api/sessions/${encodeURIComponent(id)}`, {
+    return this.scoped(`/api/sessions/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({
         title,
+        profile: this.activeProfileName || undefined,
         request_id: requestId,
         expected_revision: snapshot?.runtime_revision ?? 0,
         expected_generation: snapshot?.runtime_generation ?? undefined
@@ -161,63 +209,55 @@ export class HermesRestClient {
   // Same fenced-write contract as rename: the delete carries the revision the
   // client last saw, otherwise the backend answers 409 client_upgrade_required.
   async deleteSession(id: string) {
-    const snapshot = await this.request<any>(`/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`);
+    const snapshot = await this.scoped<any>(`/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`);
     const requestId = (globalThis as any)?.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     let query = `?request_id=${encodeURIComponent(requestId)}&expected_revision=${Number(snapshot?.runtime_revision ?? 0)}`;
     if (snapshot?.runtime_generation !== null && snapshot?.runtime_generation !== undefined) {
       query += `&expected_generation=${Number(snapshot.runtime_generation)}`;
     }
-    return this.request(`/api/sessions/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
+    return this.scoped(`/api/sessions/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
   }
   config() {
-    const prof = this.activeProfileName ? `?profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<any>(`/api/config${prof}`);
+    return this.scoped<any>(`/api/config`);
   }
   updateConfig(config: any) {
-    const prof = this.activeProfileName ? `?profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request(`/api/config${prof}`, {
+    return this.scoped(`/api/config`, {
       method: 'PUT',
       body: JSON.stringify({ config })
     });
   }
   modelInfo() {
-    const prof = this.activeProfileName ? `?profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<any>(`/api/model/info${prof}`);
+    return this.scoped<any>(`/api/model/info`);
   }
   modelOptions() {
-    const prof = this.activeProfileName ? `?profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request<any>(`/api/model/options${prof}`);
+    return this.scoped<any>(`/api/model/options`);
   }
   setModel(provider: string, model: string) {
-    const prof = this.activeProfileName ? `?profile=${encodeURIComponent(this.activeProfileName)}` : '';
-    return this.request(`/api/model/set${prof}`, { method: 'POST', body: JSON.stringify({ scope: 'main', provider, model }) });
+    return this.scoped(`/api/model/set`, { method: 'POST', body: JSON.stringify({ scope: 'main', provider, model }) });
   }
-  skills() { return this.request<SkillInfo[]>('/api/skills'); }
-  toggleSkill(name: string, enabled: boolean) { return this.request('/api/skills/toggle', { method: 'PUT', body: JSON.stringify({ name, enabled }) }); }
-  toolsets() { return this.request<ToolsetInfo[]>('/api/tools/toolsets'); }
-  toggleToolset(name: string, enabled: boolean) { return this.request(`/api/tools/toolsets/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
-  toolsetConfig(name: string) { return this.request<any>(`/api/tools/toolsets/${encodeURIComponent(name)}/config`); }
-  cronJobs(profile = 'all') {
-    const p = profile ? `?profile=${encodeURIComponent(profile)}` : '';
-    return this.request<CronJob[]>(`/api/cron/jobs${p}`);
-  }
-  createCronJob(body: any) { return this.request<CronJob>('/api/cron/jobs', { method: 'POST', body: JSON.stringify(body) }); }
-  pauseCronJob(id: string) { return this.request<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/pause`, { method: 'POST' }); }
-  resumeCronJob(id: string) { return this.request<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/resume`, { method: 'POST' }); }
-  triggerCronJob(id: string) { return this.request<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/trigger`, { method: 'POST' }, 60000); }
-  deleteCronJob(id: string) { return this.request(`/api/cron/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
-  mcpServers() { return this.request<{servers?: McpServer[]} | McpServer[]>('/api/mcp/servers'); }
-  createMcpServer(body: any) { return this.request<McpServer>('/api/mcp/servers', { method: 'POST', body: JSON.stringify(body) }); }
-  deleteMcpServer(name: string) { return this.request(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: 'DELETE' }); }
-  testMcpServer(name: string) { return this.request<any>(`/api/mcp/servers/${encodeURIComponent(name)}/test`, { method: 'POST' }); }
-  mcpCatalog() { return this.request<any>('/api/mcp/catalog'); }
-  installMcp(body: any) { return this.request('/api/mcp/catalog/install', { method: 'POST', body: JSON.stringify(body) }); }
-  setMcpEnabled(name: string, enabled: boolean) { return this.request(`/api/mcp/servers/${encodeURIComponent(name)}/enabled`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
+  skills() { return this.scoped<SkillInfo[]>('/api/skills'); }
+  toggleSkill(name: string, enabled: boolean) { return this.scoped('/api/skills/toggle', { method: 'PUT', body: JSON.stringify({ name, enabled }) }); }
+  toolsets() { return this.scoped<ToolsetInfo[]>('/api/tools/toolsets'); }
+  toggleToolset(name: string, enabled: boolean) { return this.scoped(`/api/tools/toolsets/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
+  toolsetConfig(name: string) { return this.scoped<any>(`/api/tools/toolsets/${encodeURIComponent(name)}/config`); }
+  cronJobs() { return this.scoped<CronJob[]>('/api/cron/jobs'); }
+  createCronJob(body: any) { return this.scoped<CronJob>('/api/cron/jobs', { method: 'POST', body: JSON.stringify(body) }); }
+  pauseCronJob(id: string) { return this.scoped<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/pause`, { method: 'POST' }); }
+  resumeCronJob(id: string) { return this.scoped<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/resume`, { method: 'POST' }); }
+  triggerCronJob(id: string) { return this.scoped<CronJob>(`/api/cron/jobs/${encodeURIComponent(id)}/trigger`, { method: 'POST' }, 60000); }
+  deleteCronJob(id: string) { return this.scoped(`/api/cron/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
+  mcpServers() { return this.scoped<{servers?: McpServer[]} | McpServer[]>('/api/mcp/servers'); }
+  createMcpServer(body: any) { return this.scoped<McpServer>('/api/mcp/servers', { method: 'POST', body: JSON.stringify(body) }); }
+  deleteMcpServer(name: string) { return this.scoped(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: 'DELETE' }); }
+  testMcpServer(name: string) { return this.scoped<any>(`/api/mcp/servers/${encodeURIComponent(name)}/test`, { method: 'POST' }); }
+  mcpCatalog() { return this.scoped<any>('/api/mcp/catalog'); }
+  installMcp(body: any) { return this.scoped('/api/mcp/catalog/install', { method: 'POST', body: JSON.stringify(body) }); }
+  setMcpEnabled(name: string, enabled: boolean) { return this.scoped(`/api/mcp/servers/${encodeURIComponent(name)}/enabled`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
   profiles() { return this.request<any>('/api/profiles'); }
   createProfile(body: any) { return this.request<any>('/api/profiles', { method: 'POST', body: JSON.stringify(body) }); }
   profileSetupCommand(name: string) { return this.request<{command: string}>(`/api/profiles/${encodeURIComponent(name)}/setup-command`); }
-  logs(lines = 100) { return this.request<any>(`/api/logs?lines=${lines}`); }
-  analytics(days = 7) { return this.request<any>(`/api/analytics/usage?days=${days}`); }
+  logs(lines = 100) { return this.scoped<any>(`/api/logs?lines=${lines}`); }
+  analytics(days = 7) { return this.scoped<any>(`/api/analytics/usage?days=${days}`); }
 }
 
 export async function probeGateway(baseUrl: string): Promise<GatewayProbe> {
@@ -237,6 +277,8 @@ export async function probeGateway(baseUrl: string): Promise<GatewayProbe> {
   }
   return { baseUrl: clean, status, authRequired, providers, injectedToken };
 }
+
+export class SignInRequired extends Error {}
 
 export async function prepareConnectionProfile(profile: ConnectionProfile): Promise<{ profile: ConnectionProfile; status: any; message: string }> {
   const probe = await probeGateway(profile.baseUrl);
@@ -262,10 +304,11 @@ export async function prepareConnectionProfile(profile: ConnectionProfile): Prom
   } else {
     try {
       await client.authMe();
-    } catch {
+    } catch (error) {
+      if (!(error instanceof DashboardError) || ![401, 403].includes(error.status)) throw error;
       const providerList = providerListLabel(probe.providers);
       if (passwordProvider) {
-        throw new Error(`This dashboard is protected by Hermes internal login (${providerLabel(passwordProvider)}). Enter username/password, then connect again.`);
+        throw new SignInRequired('Sign in with your dashboard username and password.');
       }
       throw new Error(`External browser OAuth is gating this dashboard (${providerList}). Hermes Mobile does not use a WebView cookie bridge. Use Tailnet Quick Connect with --insecure, or enable a Hermes internal username/password provider.`);
     }
@@ -300,21 +343,29 @@ export class HermesRpcClient {
   connect(): Promise<void> {
     this.close();
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(buildWsUrlForProfile(this.profile));
+      const ws = new WebSocket(buildWsUrlForProfile(this.profile, this.activeProfileName));
       this.ws = ws;
-      const failTimer = setTimeout(() => reject(new Error('WebSocket connection timed out')), 10000);
+      const failTimer = setTimeout(() => {
+        reject(new Error('WebSocket connection timed out'));
+        if (this.ws === ws) this.close();
+      }, 10000);
       ws.onopen = () => {
         clearTimeout(failTimer);
+        if (this.ws !== ws) return;
         this.startKeepAlive();
         this.advertiseCapabilities();
         resolve();
       };
       ws.onerror = () => { clearTimeout(failTimer); reject(new Error('Could not connect to /api/ws. Ensure Hermes is running with --tui and that auth is valid.')); };
-      ws.onmessage = event => this.handleMessage(String(event.data));
+      ws.onmessage = event => { if (this.ws === ws) this.handleMessage(String(event.data)); };
       ws.onclose = (ev: any) => {
         clearTimeout(failTimer);
-        this.stopKeepAlive();
-        for (const [id, req] of this.pending) { clearTimeout(req.timer); req.reject(new Error('Hermes WebSocket closed')); this.pending.delete(id); }
+        reject(new Error('Hermes WebSocket closed before connecting'));
+        if (this.ws === ws) {
+          this.ws = undefined;
+          this.stopKeepAlive();
+          this.rejectPending();
+        }
         const info: RpcCloseInfo = { code: Number(ev?.code ?? 0), reason: String(ev?.reason ?? ''), byClient: this.intentional.has(ws) };
         for (const h of this.closeHandlers) { try { h(info); } catch {} }
       };
@@ -335,7 +386,9 @@ export class HermesRpcClient {
         // App is in the background; mobile browser throttles timers, do not kill socket prematurely
         return;
       }
+      const socket = this.ws;
       this.request('ping', {}, 25000).catch(() => {
+        if (socket !== this.ws) return;
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         try { this.ws?.close(); } catch {}
       });
@@ -451,14 +504,20 @@ export class HermesRpcClient {
     }
   }
 
-  request<T=any>(method: string, params: Record<string, any> = {}, timeoutMs = 45000): Promise<T> {
+  async request<T=any>(method: string, params: Record<string, any> = {}, timeoutMs = 45000): Promise<T> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) throw new Error('Hermes WebSocket is not connected');
     const id = String(this.nextId++);
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out`)); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws!.send(payload + '\n');
+      try {
+        this.ws!.send(payload + '\n');
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -558,5 +617,22 @@ export class HermesRpcClient {
     }
     return this.request('clarify.respond', this.withProfile({ session_id, request_id: prompt_id, answer }));
   }
-  close() { this.stopKeepAlive(); const ws = this.ws; if (ws) this.intentional.add(ws); ws?.close(); this.ws = undefined; }
+  private rejectPending() {
+    for (const req of this.pending.values()) {
+      clearTimeout(req.timer);
+      req.reject(new Error('Hermes WebSocket closed'));
+    }
+    this.pending.clear();
+  }
+
+  close() {
+    this.stopKeepAlive();
+    this.rejectPending();
+    const ws = this.ws;
+    this.ws = undefined;
+    if (ws) {
+      this.intentional.add(ws);
+      ws.close();
+    }
+  }
 }

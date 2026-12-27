@@ -289,6 +289,10 @@
       #cockpit-desktop-sidebar {
         transition: width 280ms cubic-bezier(0.32, 0.72, 0, 1), opacity 200ms ease, border-width 280ms ease, visibility 280ms;
       }
+      /* Make search focusable as soon as Ctrl+K reveals the sidebar. */
+      #cockpit-desktop-sidebar:not([aria-hidden="true"]) {
+        transition-property: width, opacity, border-width;
+      }
       #cockpit-desktop-sidebar-inner {
         transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1);
       }
@@ -299,7 +303,7 @@
         *, *::before, *::after {
           animation-duration: 0.01ms !important;
           animation-iteration-count: 1 !important;
-          transition-duration: 0.01ms !important;
+          transition-duration: 0s !important;
         }
       }
     </style>

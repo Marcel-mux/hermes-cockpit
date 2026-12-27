@@ -28,7 +28,8 @@
     "typecheck": "tsc --noEmit",
     "test:api": "node scripts/smoke-hermes-api.mjs",
     "test:turn": "tsc src/turnState.ts --outDir .tmp-tests --module commonjs --target es2022 --moduleResolution node --skipLibCheck && node --test tests/turnState.test.cjs",
-    "build:web": "expo export --platform web --output-dir dist && node scripts/finalize-web.mjs"
+    "build:web": "expo export --platform web --output-dir dist && node scripts/finalize-web.mjs",
+    "test": "tsc src/turnState.ts src/api/hermes.ts src/telemetry.ts --outDir .tmp-tests --module commonjs --target es2022 --moduleResolution node --skipLibCheck --strict && node --test tests/*.test.cjs"
   },
   "dependencies": {
     "@expo/vector-icons": "^15.1.1",
@@ -49,5 +50,8 @@
     "@types/react": "~19.1.10",
     "babel-preset-expo": "~54.0.8",
     "typescript": "~5.9.2"
+  },
+  "overrides": {
+    "postcss": "^8.5.23"
   }
 }

@@ -1,14 +1,15 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, AppState, Easing, Image, Keyboard, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Animated, AppState, Easing, Image, Keyboard, Linking, Modal, Platform, Pressable as NativePressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, Octicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 
-import { HermesRestClient, HermesRpcClient, normalizeBaseUrl, prepareConnectionProfile } from './src/api/hermes';
+import { HermesRestClient, HermesRpcClient, normalizeBaseUrl, prepareConnectionProfile, SignInRequired } from './src/api/hermes';
 import { deleteProfile, loadProfiles, upsertProfile, loadLastSessionId, saveLastSessionId, clearLastSessionId, loadThemeMode, saveThemeMode, loadThemePreset, saveThemePreset, loadMessageModels, saveMessageModels, loadSelectedHermesProfile, saveSelectedHermesProfile, loadSoundEnabled, saveSoundEnabled, loadTextScale, saveTextScale, loadDesktopSidebarHidden, saveDesktopSidebarHidden, TEXT_SCALE_EVENT } from './src/storage';
 import { lightColors, darkColors, createStyles, ThemeColors, ThemePresetId, THEME_PRESETS, getThemeColors, getThemeChromeColor, getThemeLiquidOrbs, isValidThemePreset, radius, shadow } from './src/theme';
+import { hostSummary, percent } from './src/telemetry';
 import { MarkdownView } from './src/MarkdownView';
 import { classifySubmitReceipt, evaluatePendingQueue } from './src/turnState';
 
@@ -46,7 +47,7 @@ const REASONING_OPTIONS = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Med' },
   { value: 'high', label: 'High' },
-  { value: 'max', label: 'Maks' }
+  { value: 'max', label: 'Max' }
 ];
 const REASONING_AUTO = 'auto';
 
@@ -66,6 +67,11 @@ const NO_TOOL_PARTS: NonTextPart[] = [];
 const TABULAR_NUMS_STYLE: any = Platform.OS === 'web'
   ? { fontVariantNumeric: 'tabular-nums' }
   : { fontVariant: ['tabular-nums'] };
+
+// React Native Web otherwise renders a focusable div without a control role.
+function Pressable(props: React.ComponentProps<typeof NativePressable>) {
+  return <NativePressable role="button" {...props} />;
+}
 
 function webEnterAnim(name: string, durationMs = 220): any {
   if (Platform.OS !== 'web') return undefined;
@@ -103,6 +109,16 @@ function SlidingThumb({ count, index, borderRadius = 6, inset = 3 }: { count: nu
 }
 
 let nextSmoothModalId = 1;
+// React Native Web stops keydown bubbling in TextInput. Capture shortcuts
+// while leaving keyboard composition and ordinary typing to the input.
+function listenForShortcut(handler: (event: KeyboardEvent) => void) {
+  const listener = (event: KeyboardEvent) => {
+    if (!event.isComposing && !event.defaultPrevented) handler(event);
+  };
+  window.addEventListener('keydown', listener, true);
+  return () => window.removeEventListener('keydown', listener, true);
+}
+
 const openModalStack: Array<{ id: number; close: () => void }> = [];
 
 function SmoothModal({
@@ -145,9 +161,9 @@ function SmoothModal({
         closeRef.current();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    const unsubscribe = listenForShortcut(onKeyDown);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      unsubscribe();
       const idx = openModalStack.findIndex(item => item.id === entry.id);
       if (idx >= 0) openModalStack.splice(idx, 1);
     };
@@ -202,7 +218,7 @@ function SmoothModal({
       pointerEvents={phase === 'closing' ? 'none' : 'auto'}
       {...(isWeb ? ({ dataSet: { cockpitScrim: variant, cockpitState: phase } } as any) : {})}
     >
-      <Pressable style={StyleSheet.absoluteFill} onPress={onRequestClose} />
+      <NativePressable accessible={false} tabIndex={-1} style={StyleSheet.absoluteFill} onPress={onRequestClose} />
     </View>
   );
   const panelNode = (
@@ -242,16 +258,16 @@ type ComposerAttachmentItem = {
   base64: string;
 };
 
-type Tab = 'home' | 'chat' | 'logs' | 'pulse' | 'settings' | 'approvals' | 'artifacts' | 'ops';
+type Tab = 'home' | 'chat' | 'logs' | 'pulse' | 'settings' | 'approvals' | 'artifacts';
 type SettingsSubScreen = 'main' | 'skills' | 'artifacts' | 'mcp' | 'cron';
-type OpsScreen = 'hub' | 'skills' | 'mcp' | 'cron' | 'logs';
 type MessageRole = 'user' | 'assistant' | 'system' | 'tool';
 type ToolStatus = 'running' | 'done' | 'error';
 type NonTextPart = { kind: 'tool' | 'skill' | 'thought'; name: string; status: ToolStatus; summary: string; detail?: string };
 type MessagePart =
   | { kind: 'text'; text: string }
   | NonTextPart;
-type Message = { id: string; role: MessageRole; text: string; at: number; parts?: MessagePart[]; tokenCount?: number; model?: string; reasoning?: string; failed?: boolean };
+type RetryPrompt = { text: string; attachments: ComposerAttachmentItem[]; submissionId: string };
+type Message = { id: string; role: MessageRole; text: string; at: number; parts?: MessagePart[]; tokenCount?: number; model?: string; reasoning?: string; retry?: RetryPrompt };
 type ArtifactKind = 'image' | 'file' | 'link';
 type ArtifactOrigin = 'given' | 'produced';
 type ArtifactItem = { session: string; kind: ArtifactKind; label: string; value: string; href: string; canOpen: boolean; at: number; origin: ArtifactOrigin };
@@ -273,6 +289,8 @@ function titleOf(s: SessionSummary): string { return safeText(s.title || s.name 
 function shortId(id: string) { return id ? id.slice(0, 10) : 'new'; }
 function sessionTime(s: SessionSummary): number {
   const raw = safeText(s.updated_at || s.created_at || (s as any).last_message_at || (s as any).last_updated || (s as any).timestamp);
+  const timestamp = Number(raw);
+  if (Number.isFinite(timestamp) && timestamp > 0) return timestamp > 1e12 ? timestamp : timestamp * 1000;
   const parsed = raw ? Date.parse(raw) : 0;
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
   const compactDate = `${sessionId(s)} ${titleOf(s)}`.match(/(20\d{2})(\d{2})(\d{2})(?:[_-](\d+))?/);
@@ -347,6 +365,25 @@ function isInternalAutomationSession(s: SessionSummary): boolean {
   return false;
 }
 function isUserFacingSession(s: SessionSummary): boolean { return !isInternalAutomationSession(s); }
+
+function sessionError(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message.trim() : safeText(error).trim();
+  switch (message.toLowerCase()) {
+    case 'not_found':
+    case 'not found':
+    case '404 not found':
+    case 'session not found':
+      return 'Chat unavailable in this profile. Check the profile or open another chat.';
+    case 'profile_mismatch':
+      return 'This chat belongs to a different profile. Switch profiles to continue.';
+    case 'session_busy':
+      return 'This chat is busy. Try again after the current turn finishes.';
+    case 'permission_denied':
+      return 'You do not have permission to change this chat.';
+    default:
+      return message || fallback;
+  }
+}
 
 function safeText(value: any, fallback = ''): string {
   if (value == null) return fallback;
@@ -535,32 +572,6 @@ function messageFromRaw(raw: any, index: number, defaultModel?: string, store?: 
   return { id, role, text, parts, at: messageTime(raw, Date.now()), tokenCount, model, reasoning };
 }
 
-// Transkrip penuh satu sesi bisa ~250 KB. Buka app memicu beberapa jalur sekaligus
-// (instant load saat buka sesi, syncMessages dari event focus/WS, sync setelah turn),
-// dan sebelumnya tiap jalur narik ulang transkrip yang sama. Satu fetch di-share:
-// TTL pendek buat request beruntun + dedupe request yang masih jalan.
-const TRANSCRIPT_TTL_MS = 1500;
-const transcriptCache = new Map<string, { at: number; data: any }>();
-const transcriptPending = new Map<string, Promise<any>>();
-
-async function fetchTranscript(rest: any, sid: string, maxAgeMs: number = TRANSCRIPT_TTL_MS) {
-  const hit = transcriptCache.get(sid);
-  if (hit && Date.now() - hit.at < maxAgeMs) return hit.data;
-  const pending = transcriptPending.get(sid);
-  if (pending) return pending;
-  const job = (async () => {
-    try {
-      const data = await rest.sessionMessages(sid);
-      transcriptCache.set(sid, { at: Date.now(), data });
-      return data;
-    } finally {
-      transcriptPending.delete(sid);
-    }
-  })();
-  transcriptPending.set(sid, job);
-  return job;
-}
-
 function normalizeMessages(data: any, defaultModel?: string, store?: Record<string, string>): Message[] {
   const rows = Array.isArray(data) ? data : data?.messages || [];
   return rows.map((m: any, i: number) => messageFromRaw(m, i, defaultModel, store)).filter(isVisibleMessage);
@@ -597,7 +608,7 @@ export default function App() {
   const [themePickerOpen, setThemePickerOpen] = useState(false);
   const [desktopSidebarHidden, setDesktopSidebarHidden] = useState(false);
   const [mobileDrawerSignal, setMobileDrawerSignal] = useState(0);
-  const { width: windowWidth } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const isDesktop = windowWidth >= 960;
 
   useEffect(() => {
@@ -739,6 +750,9 @@ export default function App() {
   }, []);
 
   const toggleDesktopSidebar = useCallback(() => {
+    if (Platform.OS === 'web' && document.getElementById('cockpit-desktop-sidebar')?.contains(document.activeElement)) {
+      document.getElementById('cockpit-sidebar-toggle')?.focus({ preventScroll: true });
+    }
     setDesktopSidebarHidden(prev => {
       const next = !prev;
       saveDesktopSidebarHidden(next).catch(() => undefined);
@@ -767,13 +781,13 @@ export default function App() {
   useEffect(() => {
     if (Platform.OS !== 'web' || !isDesktop || tab === 'home' || typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (openModalStack.length > 0) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'b' || e.key === '\\')) {
         e.preventDefault();
         toggleDesktopSidebar();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return listenForShortcut(onKeyDown);
   }, [isDesktop, tab, toggleDesktopSidebar]);
   const prevTabRef = useRef<{ tab: Tab; sub: SettingsSubScreen }>({ tab: 'chat', sub: 'main' });
   const [tabAnimState, setTabAnimState] = useState<{ tick: number; dir: 'left' | 'right' }>({ tick: 0, dir: 'right' });
@@ -824,9 +838,7 @@ export default function App() {
     }
     return { opacity: tabOpacity, transform: [{ translateX: tabSlideX }] };
   }, [tabAnimState, tabOpacity, tabSlideX]);
-  const [opsScreen, setOpsScreen] = useState<OpsScreen>('hub');
   const [status, setStatus] = useState<Status>('idle');
-  const [statusPayload, setStatusPayload] = useState<any>(null);
 
   const swipeStateRef = useRef<{ tab: Tab; sub: SettingsSubScreen; status: Status; modalOpen: boolean }>({
     tab: 'chat',
@@ -929,10 +941,13 @@ export default function App() {
     const client = rpcRef.current;
     if (!client) throw new Error('Hermes WebSocket is not connected');
     const r: any = await client.resumeSession(sid);
-    hydratePendingPrompts(sid, r?.prompts);
+    if (client === rpcRef.current) hydratePendingPrompts(sid, r?.prompts);
     return r;
   }, [hydratePendingPrompts]);
   const [activeSession, setActiveSession] = useState('');
+  const openSessionRef = useRef<((id: string) => Promise<void>) | null>(null);
+  const sessionTargetVersionRef = useRef(0);
+  const openChat = (id: string) => { void openSessionRef.current?.(id); };
   const [activeRuntimeSession, setActiveRuntimeSession] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
   const messagesRef = useRef<Message[]>([]);
@@ -946,6 +961,7 @@ export default function App() {
   const reconnectAttemptRef = useRef(0);
   const reconnectRef = useRef<() => void>(() => {});
 
+  const [profileError, setProfileError] = useState('');
   const [currentProfileName, setCurrentProfileName] = useState('hermes-cockpit');
   const currentProfileNameRef = useRef('hermes-cockpit');
   useEffect(() => { currentProfileNameRef.current = currentProfileName; }, [currentProfileName]);
@@ -960,6 +976,8 @@ export default function App() {
   // profil/default, jadi pill-nya salah nampilin begitu pindah sesi.
   const [sessionModelInfo, setSessionModelInfo] = useState<any>(null);
   const [modelOptions, setModelOptions] = useState<any>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const modelRequestRef = useRef(0);
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState('');
 
@@ -1008,6 +1026,7 @@ export default function App() {
   const sessionModelInfoRef = useRef<any>(null);
   useEffect(() => { sessionModelInfoRef.current = sessionModelInfo; }, [sessionModelInfo]);
 
+  const storageScope = `${profile?.id || 'none'}.${currentProfileName}`;
   const rest = useMemo(() => profile ? new HermesRestClient(profile, currentProfileName) : null, [profile, currentProfileName]);
 
   const loadModel = useCallback(async () => {
@@ -1017,6 +1036,7 @@ export default function App() {
         rest.modelInfo().catch(() => null),
         rest.config().catch(() => null),
       ]);
+      if (rest.activeProfileName !== currentProfileNameRef.current || !profileRef.current) return;
       if (info) setModelInfo(info);
       const effortRaw = cfg?.agent?.reasoning_effort;
       // Kosong/absen di config = "auto" (provider yang nentuin), bukan 'off'.
@@ -1029,7 +1049,7 @@ export default function App() {
     try {
       const raw: any = await rest.profiles();
       const list = Array.isArray(raw) ? raw : (raw?.profiles || []);
-      setAvailableProfiles(list);
+      if (profileRef.current) setAvailableProfiles(list);
     } catch {}
   }, [rest]);
 
@@ -1046,19 +1066,24 @@ export default function App() {
     setModelPickerNotice('');
     setPendingModelConfirm(null);
     setModelModalOpen(true);
+    const request = ++modelRequestRef.current;
+    setModelOptions(null);
     if (!rest) return;
+    setLoadingModels(true);
     try {
       const opts = await rest.modelOptions();
-      setModelOptions(opts);
+      if (request === modelRequestRef.current) setModelOptions(opts);
     } catch (e: any) {
-      const msg = safeText(e?.message || 'Failed to load model options.');
-      setModelPickerError(msg);
-      setError(msg);
+      if (request === modelRequestRef.current) setModelPickerError(safeText(e?.message || 'Failed to load model options.'));
+    } finally {
+      if (request === modelRequestRef.current) setLoadingModels(false);
     }
   };
 
   const selectModel = async (providerSlug: string, modelId: string, confirmToken?: string) => {
-    if (!rest) return;
+    if (!rest || switchingModel) return;
+    const version = sessionTargetVersionRef.current;
+    const isCurrent = () => sessionTargetVersionRef.current === version;
     setSwitchingModel(true);
     setModelPickerError('');
     setModelPickerNotice('');
@@ -1067,13 +1092,15 @@ export default function App() {
       const rpc = rpcRef.current;
       let sid = activeRuntimeSession;
       let snapshot: any = null;
-      if (rpc && !sid && activeSession) {
-        try {
-          snapshot = await resumeSessionHydrated(activeSession);
-          sid = safeText(snapshot?.session_id || snapshot?.runtime_session_id || snapshot?.id);
-          if (sid) setActiveRuntimeSession(sid);
-        } catch {}
+      // A failed resume must not turn a session change into a profile-wide write.
+      if (activeSession && !sid) {
+        snapshot = await resumeSessionHydrated(activeSession);
+        if (!isCurrent()) return;
+        sid = safeText(snapshot?.session_id || snapshot?.runtime_session_id || snapshot?.id);
+        if (!sid) throw new Error('Could not resume this session. Reconnect and try again.');
+        setActiveRuntimeSession(sid);
       }
+      if (sid && !rpc) throw new Error('Reconnect before switching the session model.');
       if (rpc && sid) {
         // Newer Hermes Agent backends reject `/model` via `slash.exec` and require
         // revision-fenced `session.mutate` (`operation: 'model'`).
@@ -1081,6 +1108,7 @@ export default function App() {
         try {
           if (!snapshot || typeof snapshot.revision !== 'number' || typeof snapshot.execution_generation !== 'number') {
             snapshot = await resumeSessionHydrated(sid);
+            if (!isCurrent()) return;
           }
           if (typeof snapshot?.revision !== 'number' || typeof snapshot?.execution_generation !== 'number') {
             throw new Error('method_missing_snapshot');
@@ -1096,6 +1124,7 @@ export default function App() {
             operation: 'model',
             payload,
           });
+          if (!isCurrent()) return;
           if (res?.status === 'confirmation_required' && res?.confirm) {
             setPendingModelConfirm({
               provider: providerSlug,
@@ -1105,44 +1134,48 @@ export default function App() {
             });
             return;
           }
+          setPendingModelConfirm(null);
           if (res?.status === 'deferred') {
             setModelPickerNotice('Model switch queued for the next turn.');
             setSessionModelInfo({ model: modelId, provider: providerSlug });
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
             return;
           }
-          setPendingModelConfirm(null);
         } catch (mutErr: any) {
           const msg = safeText(mutErr?.message || '');
           const isUnsupported = msg === 'method_missing_snapshot' || /method not found|-32601|unknown method|unsupported/i.test(msg);
           if (!isUnsupported) throw mutErr;
           usedLegacyFallback = true;
         }
+        if (!isCurrent()) return;
         if (usedLegacyFallback) {
           const res: any = await rpc.slashExec(sid, `/model ${modelId}`);
+          if (!isCurrent()) return;
           const out = safeText(res && (res.output || res.notice));
           if (!/Model switched/i.test(out)) {
             throw new Error(out || 'Failed to switch session model.');
           }
         }
+        setSessionModelInfo({ model: modelId, provider: providerSlug });
       } else {
         await rest.setModel(providerSlug, modelId);
+        if (!isCurrent()) return;
+        setModelInfo((prev: any) => ({ ...prev, model: modelId, provider: providerSlug }));
       }
-      setSessionModelInfo({ model: modelId, provider: providerSlug });
-      setModelInfo((prev: any) => ({ ...prev, model: modelId, provider: providerSlug }));
       setModelModalOpen(false);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (e: any) {
-      const msg = safeText(e?.message || 'Failed to switch model.');
-      setModelPickerError(msg);
-      setError(msg);
+      if (!isCurrent()) return;
+      setModelPickerError(activeSession
+        ? sessionError(e, 'Failed to switch the chat model.')
+        : safeText(e?.message || 'Failed to switch the profile model.'));
     } finally {
       setSwitchingModel(false);
     }
   };
 
   const selectReasoning = async (effort: string) => {
-    if (!rest) return;
+    if (!rest || updatingReasoning) return;
     setUpdatingReasoning(true);
     setModelPickerError('');
     try {
@@ -1155,49 +1188,81 @@ export default function App() {
     } catch (e: any) {
       const msg = safeText(e?.message || 'Failed to update reasoning effort.');
       setModelPickerError(msg);
-      setError(msg);
     } finally {
       setUpdatingReasoning(false);
     }
   };
 
-  const switchProfile = async (pName: string) => {
-    if (pName === currentProfileName) {
-      setProfileModalOpen(false);
-      return;
-    }
-    setCurrentProfileName(pName);
-    currentProfileNameRef.current = pName;
-    setProfileModalOpen(false);
-    saveSelectedHermesProfile(pName).catch(() => undefined);
+  // Invalidate in-flight connections before changing authority or leaving the app.
+  const connectionVersion = useRef(0);
+  const resetConnection = useCallback(() => {
+    connectionVersion.current++;
+    sessionTargetVersionRef.current++;
+    inFlightRef.current = null;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
+    reconnectAttemptRef.current = 0;
+    rpcRef.current?.close();
+    rpcRef.current = null;
+    setWsOpen(false);
+    activeSessionRef.current = '';
+    activeRuntimeSessionRef.current = '';
+    messagesRef.current = [];
     setActiveSession('');
     setActiveRuntimeSession('');
     setMessages([]);
-    setStreamingReasoning?.('');
-    flushReasoningBuffer?.('clear');
-    clearLastSessionId().catch(() => undefined);
+    setEvents([]);
+    setStreamingReasoning('');
+    flushReasoningBuffer('clear');
+    sessionReasoningMapRef.current = {};
+    setSessionModelInfo(null);
+    setModelInfo(null);
+    setReasoningEffort(REASONING_AUTO);
+    modelRequestRef.current++;
+    setModelModalOpen(false);
+    setProfileModalOpen(false);
+    setNewProfileModalOpen(false);
+    setModelOptions(null);
+    setLoadingModels(false);
+    setError('');
+  }, [flushReasoningBuffer]);
 
-    try {
-      await reconnectNow(false, pName);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
-    } catch (e: any) {
-      setError(e.message);
-    }
+  const disconnect = async () => {
+    const id = profile?.id;
+    resetConnection();
+    profileRef.current = null;
+    setProfile(null);
+    setStatus('idle');
+
+    setAvailableProfiles([]);
+    setTab('home');
+    setSettingsSubScreen('main');
+    if (id) setProfiles(await deleteProfile(id));
+  };
+
+  const switchProfile = async (pName: string) => {
+    setProfileModalOpen(false);
+    if (pName === currentProfileName) return;
+    resetConnection();
+    setCurrentProfileName(pName);
+    currentProfileNameRef.current = pName;
+    saveSelectedHermesProfile(pName).catch(() => undefined);
+    await reconnectNow(false, pName);
+    if (rpcRef.current?.connected) Haptics.selectionAsync().catch(() => undefined);
   };
 
   const createProfile = async () => {
-    const name = newProfileName.trim();
-    if (!name || !rest) return;
+    const name = newProfileName.trim().toLowerCase();
+    if (!name || !rest || creatingProfile) return;
+    setProfileError('');
     setCreatingProfile(true);
     try {
-      await rest.createProfile({ name, clone_from: 'default', description: `Created via Hermes Cockpit` });
+      await rest.createProfile({ name, clone_from: 'default', description: 'Created via Hermes Cockpit' });
       setNewProfileName('');
       setNewProfileModalOpen(false);
-      await loadProfilesList();
-      setCurrentProfileName(name);
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+      await switchProfile(name);
     } catch (e: any) {
-      setError(e.message);
+      setProfileError(e.message || 'Could not create this profile.');
     } finally {
       setCreatingProfile(false);
     }
@@ -1229,6 +1294,7 @@ export default function App() {
 
   const attachRpcEvents = useCallback((rpc: HermesRpcClient) => {
     rpc.onEvent((event: HermesEvent) => {
+      if (rpcRef.current !== rpc) return;
       setEvents(prev => [{ ...event, receivedAt: Date.now() }, ...prev].slice(0, 80));
 
       const evSid = event.session_id;
@@ -1331,48 +1397,68 @@ export default function App() {
     setActiveRuntimeSession('');
     const activeProf = profName || currentProfileNameRef.current;
     const rpc = new HermesRpcClient(runtimeProfile, activeProf);
+    rpcRef.current = rpc;
     attachRpcEvents(rpc);
     let opened = false;
     rpc.onClose(info => {
-      if (rpcRef.current === rpc) setWsOpen(false);
+      if (rpcRef.current !== rpc) return;
+      setWsOpen(false);
       if (info.byClient) return; // deliberate close (new connect / unmount)
       if (!opened) return; // never established: let connect() surface the error
       scheduleReconnect(`code ${info.code}${info.reason ? ` ${info.reason}` : ''}`);
     });
-    await rpc.connect();
+    try {
+      await rpc.connect();
+    } catch (error) {
+      rpc.close();
+      if (rpcRef.current === rpc) rpcRef.current = null;
+      throw error;
+    }
+    if (rpcRef.current !== rpc) return;
     opened = true;
-    rpcRef.current = rpc;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
     setWsOpen(true);
     reconnectAttemptRef.current = 0;
   }, [attachRpcEvents, scheduleReconnect]);
 
   // Full connect: probe the dashboard, authenticate, open the socket.
-  const connect = useCallback((target?: ConnectionProfile | null) => {
+  const connect = useCallback((target?: ConnectionProfile | null, automatic = false) => {
     const targetProfile = target ?? profileRef.current;
     if (!targetProfile) return Promise.resolve();
     if (inFlightRef.current) return inFlightRef.current;
+    const version = connectionVersion.current;
     const run = (async () => {
       setStatus('testing'); setError('');
       try {
         const prepared = await prepareConnectionProfile(targetProfile);
-        setStatusPayload({ ...prepared.status, mobile_message: prepared.message });
+        if (version !== connectionVersion.current) return;
         await openRpc(prepared.profile);
+        if (version !== connectionVersion.current) return;
         setStatus('connected');
         const updated = { ...prepared.profile, wsTicket: undefined, lastUsedAt: Date.now() };
         profileRef.current = updated;
         setProfile(updated);
-        setProfiles(await upsertProfile(updated));
+        const saved = await upsertProfile(updated);
+        if (version !== connectionVersion.current) return;
+        setProfiles(saved);
         setTab('chat');
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
       } catch (e: any) {
+        if (version !== connectionVersion.current) return;
         setWsOpen(false);
-        setStatus('error'); setError(e?.message || String(e));
         setTab('home');
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
+        if (e instanceof SignInRequired) {
+          setStatus('idle');
+          if (!automatic) setError(e.message);
+        } else {
+          setStatus('error');
+          setError(e?.message || String(e));
+        }
       }
     })();
     inFlightRef.current = run;
-    run.finally(() => { inFlightRef.current = null; });
+    run.finally(() => { if (inFlightRef.current === run) inFlightRef.current = null; });
     return run;
   }, [openRpc]);
 
@@ -1382,6 +1468,7 @@ export default function App() {
     const target = profileRef.current;
     if (!target) return Promise.resolve();
     if (inFlightRef.current) return inFlightRef.current;
+    const version = connectionVersion.current;
     const activeProf = profName || currentProfileNameRef.current;
     const run = (async () => {
       if (!silent) setStatus('testing');
@@ -1392,23 +1479,35 @@ export default function App() {
           const fresh = await restClient.wsTicket();
           if (fresh?.ticket) runtime = { ...target, token: '', authMode: 'password', wsTicket: fresh.ticket, activeProfileName: activeProf };
         } catch {}
+        if (version !== connectionVersion.current) return;
         if (!runtime) {
           const prepared = await prepareConnectionProfile(target);
-          setStatusPayload({ ...prepared.status, mobile_message: prepared.message });
+          if (version !== connectionVersion.current) return;
           runtime = { ...prepared.profile, activeProfileName: activeProf };
         }
         await openRpc(runtime, activeProf);
+        if (version !== connectionVersion.current) return;
         setStatus('connected');
         setError('');
       } catch (e: any) {
+        if (version !== connectionVersion.current) return;
+        if (e instanceof SignInRequired) {
+          resetConnection();
+          profileRef.current = null;
+          setProfile({ ...target, password: undefined, wsTicket: undefined, token: '' });
+          setStatus('idle');
+          setTab('home');
+          setError('Your dashboard session expired. Sign in again.');
+          return;
+        }
         setWsOpen(false);
         scheduleReconnect(e?.message);
       }
     })();
     inFlightRef.current = run;
-    run.finally(() => { inFlightRef.current = null; });
+    run.finally(() => { if (inFlightRef.current === run) inFlightRef.current = null; });
     return run;
-  }, [openRpc, scheduleReconnect]);
+  }, [openRpc, resetConnection, scheduleReconnect]);
 
   useEffect(() => { reconnectRef.current = () => { void reconnectNow(false); }; }, [reconnectNow]);
 
@@ -1433,8 +1532,6 @@ export default function App() {
     return () => sub.remove();
   }, [reconnectNow]);
 
-  useEffect(() => { profileRef.current = profile; }, [profile]);
-
   useEffect(() => {
     // Bootstrap exactly once: load saved profiles, fall back to the default
     // backend, then run a single connect attempt.
@@ -1445,6 +1542,7 @@ export default function App() {
       if (unmounted) return;
       setProfiles(p);
       const savedHermesProf = await loadSelectedHermesProfile();
+      if (unmounted) return;
       if (savedHermesProf) {
         setCurrentProfileName(savedHermesProf);
         currentProfileNameRef.current = savedHermesProf;
@@ -1465,18 +1563,17 @@ export default function App() {
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
         };
-        const saved = await upsertProfile(targetProfile);
-        if (unmounted) return;
-        setProfiles(saved);
+
       }
-      profileRef.current = targetProfile;
       setProfile(targetProfile);
-      await connect(targetProfile);
+      await connect(targetProfile, true);
     }).catch(() => {
       if (!unmounted) setTab('home');
     });
     return () => {
       unmounted = true;
+      connectionVersion.current++;
+      sessionTargetVersionRef.current++;
       if (reconnectTimerRef.current) { clearTimeout(reconnectTimerRef.current); reconnectTimerRef.current = null; }
       rpcRef.current?.close();
     };
@@ -1492,7 +1589,6 @@ export default function App() {
               profile={profile}
               status={wsOpen ? 'connected' : status === 'connected' ? 'error' : status}
               active={tab}
-              opsScreen={opsScreen}
               modelInfo={modelInfo}
               reasoningEffort={reasoningEffort}
               onModelPress={openModelPicker}
@@ -1506,7 +1602,6 @@ export default function App() {
               onSelectTab={(next: Tab) => { setTab(next); setSettingsSubScreen('main'); }}
               onBack={
                 tab === 'settings' && settingsSubScreen !== 'main' ? () => setSettingsSubScreen('main') :
-                tab === 'ops' && opsScreen !== 'hub' ? () => setOpsScreen('hub') :
                 undefined
               }
             />
@@ -1521,7 +1616,7 @@ export default function App() {
             ) : null}
             {tab === 'home' && (
               <View style={{ flex: 1, zIndex: 1 }}>
-                <ConnectScreen isDesktop={isDesktop} profiles={profiles} active={profile} status={status} error={error} statusPayload={statusPayload} onSelect={setProfile} onSave={async (p: ConnectionProfile) => { setProfile(p); setProfiles(await upsertProfile(p)); await connect(p); }} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />
+                <ConnectScreen isDesktop={isDesktop} profiles={profiles} active={profile} status={status} error={error} onSelect={setProfile} onSave={connect} onDelete={async (id: string) => { setProfiles(await deleteProfile(id)); if (profile?.id === id) setProfile(null); }} />
               </View>
             )}
 
@@ -1537,6 +1632,10 @@ export default function App() {
               ]}
             >
               <ChatScreen
+                key={storageScope}
+                storageScope={storageScope}
+                openSessionRef={openSessionRef}
+                sessionTargetVersionRef={sessionTargetVersionRef}
                 rest={rest}
                 rpc={rpcRef.current}
                 getRpc={() => rpcRef.current}
@@ -1545,7 +1644,7 @@ export default function App() {
                 currentProfileName={currentProfileName}
                 onProfilePress={() => setProfileModalOpen(true)}
                 onNewProfilePress={() => setNewProfileModalOpen(true)}
-                onNavigate={(nextTab: Tab, nextOps?: OpsScreen) => { setTab(nextTab); if (nextOps) setOpsScreen(nextOps); }}
+                onNavigate={(nextTab: Tab, sub: SettingsSubScreen = 'main') => { setTab(nextTab); setSettingsSubScreen(sub); }}
                 isDesktop={isDesktop}
                 showDesktopSidebar={isDesktop && tab !== 'home'}
                 desktopSidebarHidden={desktopSidebarHidden}
@@ -1579,23 +1678,19 @@ export default function App() {
             </View>
 
             {tab !== 'chat' && tab !== 'home' ? (
-              <Animated.View style={[{ flex: 1, minWidth: 0, zIndex: 1 }, tabAnimStyle]}>
+              <Animated.View key={storageScope} style={[{ flex: 1, minWidth: 0, zIndex: 1 }, tabAnimStyle]}>
                 <View style={{ flex: 1, width: '100%' }}>
                   {tab === 'logs' && <LogsScreen rest={rest} />}
                   {tab === 'pulse' && (
-                    <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} />
+                    <PulseScreen rest={rest} onOpenChat={openChat} />
                   )}
                   {tab === 'settings' && settingsSubScreen === 'main' && (
                     <SettingsScreen
                       rest={rest}
                       profile={profile}
-                      statusPayload={statusPayload}
                       onOpenSubScreen={setSettingsSubScreen}
-                      onDisconnect={async () => {
-                        if (profile?.id) await deleteProfile(profile.id);
-                        setProfile(null);
-                        setTab('home');
-                      }}
+                      connected={wsOpen}
+                      onDisconnect={disconnect}
                     />
                   )}
                   {tab === 'settings' && settingsSubScreen === 'skills' && (
@@ -1610,7 +1705,7 @@ export default function App() {
                   {tab === 'settings' && settingsSubScreen === 'cron' && (
                     <CronScreen rest={rest} onBack={() => setSettingsSubScreen('main')} />
                   )}
-                  {tab === 'approvals' && <PulseScreen rest={rest} rpc={rpcRef.current} events={events} activeSession={activeSession} setActiveSession={setActiveSession} setActiveRuntimeSession={setActiveRuntimeSession} setMessages={setMessages} setTab={setTab} setOpsScreen={setOpsScreen} onBack={() => setTab('settings')} />}
+                  {tab === 'approvals' && <PulseScreen rest={rest} onOpenChat={openChat} onBack={() => setTab('settings')} />}
                   {tab === 'artifacts' && <ArtifactsScreen rest={rest} onBack={() => setTab('settings')} />}
                 </View>
               </Animated.View>
@@ -1623,9 +1718,9 @@ export default function App() {
             onRequestClose={() => setModelModalOpen(false)}
             variant="sheet"
             scrimStyle={styles.modelModalScrim}
-            panelStyle={styles.modelBottomSheet}
+            panelStyle={[styles.modelBottomSheet, windowHeight < 500 && { maxHeight: '98%', paddingBottom: 8, gap: 6 }]}
           >
-              <View style={styles.sheetDragHandle} />
+              {windowHeight >= 500 ? <View style={styles.sheetDragHandle} /> : null}
               <View style={styles.rowBetween}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.sectionTitle}>Select AI Model</Text>
@@ -1647,121 +1742,138 @@ export default function App() {
                 </Pressable>
               </View>
 
-              {/* Reasoning Effort Section */}
-              <View style={styles.reasoningSection}>
-                <View style={styles.rowBetween}>
-                  <Text style={styles.reasoningLabel}>Reasoning effort</Text>
-                  {updatingReasoning ? <ActivityIndicator size="small" color={colors.primary} /> : null}
-                </View>
-                <View style={styles.reasoningRow}>
-                  <SlidingThumb
-                    count={REASONING_OPTIONS.length}
-                    index={Math.max(0, REASONING_OPTIONS.findIndex(o => o.value === (reasoningEffort || REASONING_AUTO)))}
-                    borderRadius={6}
-                  />
-                  {REASONING_OPTIONS.map(opt => {
-                    const active = (reasoningEffort || REASONING_AUTO) === opt.value;
-                    return (
-                      <Pressable
-                        key={opt.value}
-                        onPress={() => selectReasoning(opt.value)}
-                        style={({ pressed }: any) => [
-                          styles.reasoningPill,
-                          pressed && { opacity: 0.78, transform: [{ scale: 0.95 }] },
-                        ]}
-                      >
-                        <Text style={[styles.reasoningPillText, active && styles.reasoningPillTextActive]}>
-                          {opt.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-                {reasoningEffort === REASONING_AUTO ? (
-                  <Text style={styles.muted}>Auto: effort is decided by the model/provider, not forced here.</Text>
-                ) : null}
-              </View>
-
-              <View style={styles.sidebarSearchWrap}>
-                <Ionicons name="search-outline" size={14} color={colors.muted} />
-                <TextInput
-                  value={modelSearchQuery}
-                  onChangeText={setModelSearchQuery}
-                  placeholder="Filter models or providers…"
-                  placeholderTextColor={colors.faint}
-                  style={styles.chatSearchInput}
-                  autoCapitalize="none"
-                />
-                {modelSearchQuery ? (
-                  <Pressable onPress={() => setModelSearchQuery('')} hitSlop={8}>
-                    <Ionicons name="close-circle" size={15} color={colors.muted} />
-                  </Pressable>
-                ) : null}
-              </View>
-
-              {modelPickerError ? (
-                <View style={{ backgroundColor: isDark ? 'rgba(239,68,68,0.14)' : 'rgba(220,38,38,0.08)', borderWidth: 1, borderColor: colors.bad, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 }}>
-                  <Text style={styles.error}>{modelPickerError}</Text>
-                </View>
-              ) : null}
-              {modelPickerNotice ? (
-                <View style={{ backgroundColor: isDark ? 'rgba(34,197,94,0.12)' : 'rgba(22,163,74,0.08)', borderWidth: 1, borderColor: colors.good, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 }}>
-                  <Text style={styles.success}>{modelPickerNotice}</Text>
-                </View>
-              ) : null}
-              {pendingModelConfirm ? (
-                <View style={{ backgroundColor: isDark ? 'rgba(245,158,11,0.12)' : 'rgba(217,119,6,0.08)', borderWidth: 1, borderColor: colors.warn, borderRadius: 12, padding: 12, gap: 8 }}>
-                  <Text style={{ color: colors.text, fontSize: 12, lineHeight: 17 }}>{pendingModelConfirm.message}</Text>
-                  <View style={styles.row}>
-                    <Button text="Cancel" secondary onPress={() => setPendingModelConfirm(null)} />
-                    <Button text="Confirm switch" icon="checkmark-outline" onPress={() => void selectModel(pendingModelConfirm.provider, pendingModelConfirm.model, pendingModelConfirm.confirm)} />
+              <ScrollView
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ gap: 12, paddingBottom: 8 }}
+                showsVerticalScrollIndicator={false}
+              >
+                {/* Reasoning Effort Section */}
+                <View style={styles.reasoningSection}>
+                  <View style={styles.rowBetween}>
+                    <Text style={styles.reasoningLabel}>Reasoning effort</Text>
+                    {updatingReasoning ? <ActivityIndicator size="small" color={colors.primary} /> : null}
                   </View>
+                  <View style={styles.reasoningRow}>
+                    <SlidingThumb
+                      count={REASONING_OPTIONS.length}
+                      index={Math.max(0, REASONING_OPTIONS.findIndex(o => o.value === (reasoningEffort || REASONING_AUTO)))}
+                      borderRadius={6}
+                    />
+                    {REASONING_OPTIONS.map(opt => {
+                      const active = (reasoningEffort || REASONING_AUTO) === opt.value;
+                      return (
+                        <Pressable
+                          key={opt.value}
+                          disabled={updatingReasoning || switchingModel}
+                          aria-pressed={active}
+                          onPress={() => selectReasoning(opt.value)}
+                          style={({ pressed }: any) => [
+                            styles.reasoningPill,
+                            pressed && { opacity: 0.78, transform: [{ scale: 0.95 }] },
+                          ]}
+                        >
+                          <Text style={[styles.reasoningPillText, active && styles.reasoningPillTextActive]}>
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  {reasoningEffort === REASONING_AUTO ? (
+                    <Text style={styles.muted}>Auto: effort is decided by the model/provider, not forced here.</Text>
+                  ) : null}
                 </View>
-              ) : null}
-              {switchingModel ? <LoadingBlock label="Switching model…" compact /> : (
-                <ScrollView contentContainerStyle={{ gap: 10, paddingBottom: 24 }} showsVerticalScrollIndicator={false}>
-                  {(() => {
-                    const q = modelSearchQuery.trim().toLowerCase();
-                    const providers = (modelOptions?.providers || [])
-                      .map((prov: any) => {
-                        const list = (prov.models || []).filter((m: string) =>
-                          !q || m.toLowerCase().includes(q) || String(prov.name || prov.slug || '').toLowerCase().includes(q)
-                        );
-                        return { ...prov, models: list };
-                      })
-                      .filter((p: any) => p.models.length > 0);
-                    if (!providers.length && q) {
-                      return <Text style={styles.mutedCenter}>No models matching “{modelSearchQuery}”.</Text>;
-                    }
-                    return providers.map((prov: any) => (
-                      <View key={prov.slug} style={styles.providerGroup}>
-                        <Text style={styles.providerHeader}>{prov.name}</Text>
-                        {prov.models.map((m: string) => {
-                          const isCur = m === (sessionModelInfo?.model || modelInfo?.model);
-                          return (
-                            <Pressable
-                              key={m}
-                              style={({ pressed, hovered }: any) => [
-                                styles.modelOptionItem,
-                                isCur && styles.modelOptionSelected,
-                                hovered && !isCur && { borderColor: colors.strokeStrong },
-                                pressed && { opacity: 0.78, transform: [{ scale: 0.99 }] },
-                              ]}
-                              onPress={() => selectModel(prov.slug, m)}
-                            >
-                              <View style={{ flex: 1 }}>
-                                <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>{m}</Text>
-                                <Text style={styles.modelOptionSub}>{prov.slug}</Text>
-                              </View>
-                              {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
-                            </Pressable>
+
+                <View style={styles.sidebarSearchWrap}>
+                  <Ionicons name="search-outline" size={14} color={colors.muted} />
+                  <TextInput
+                    value={modelSearchQuery}
+                    onChangeText={setModelSearchQuery}
+                    accessibilityLabel="Filter models or providers"
+                    placeholder="Filter models or providers…"
+                    placeholderTextColor={colors.faint}
+                    style={styles.chatSearchInput}
+                    autoCapitalize="none"
+                  />
+                  {modelSearchQuery ? (
+                    <Pressable accessibilityLabel="Clear model filter" onPress={() => setModelSearchQuery('')} hitSlop={8}>
+                      <Ionicons name="close-circle" size={15} color={colors.muted} />
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {modelPickerError ? (
+                  <View style={{ backgroundColor: isDark ? 'rgba(239,68,68,0.14)' : 'rgba(220,38,38,0.08)', borderWidth: 1, borderColor: colors.bad, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 }}>
+                    <Text role="alert" style={styles.error}>{modelPickerError}</Text>
+                  </View>
+                ) : null}
+                {modelPickerNotice ? (
+                  <View style={{ backgroundColor: isDark ? 'rgba(34,197,94,0.12)' : 'rgba(22,163,74,0.08)', borderWidth: 1, borderColor: colors.good, borderRadius: 10, paddingHorizontal: 11, paddingVertical: 8 }}>
+                    <Text style={styles.success}>{modelPickerNotice}</Text>
+                  </View>
+                ) : null}
+                {pendingModelConfirm ? (
+                  <View style={{ backgroundColor: isDark ? 'rgba(245,158,11,0.12)' : 'rgba(217,119,6,0.08)', borderWidth: 1, borderColor: colors.warn, borderRadius: 12, padding: 12, gap: 8 }}>
+                    <Text style={{ color: colors.text, fontSize: 12, lineHeight: 17 }}>{pendingModelConfirm.message}</Text>
+                    <View style={styles.row}>
+                      <Button text="Cancel" secondary disabled={switchingModel} onPress={() => setPendingModelConfirm(null)} />
+                      <Button text="Confirm switch" disabled={switchingModel} icon="checkmark-outline" onPress={() => void selectModel(pendingModelConfirm.provider, pendingModelConfirm.model, pendingModelConfirm.confirm)} />
+                    </View>
+                  </View>
+                ) : null}
+                {switchingModel || loadingModels ? (
+                  <LoadingBlock label={switchingModel ? "Switching model…" : "Loading models…"} compact />
+                ) : !modelOptions && modelPickerError ? (
+                  <Button text="Retry" secondary onPress={openModelPicker} />
+                ) : (
+                  <View style={{ gap: 10 }}>
+                    {(() => {
+                      const q = modelSearchQuery.trim().toLowerCase();
+                      const providers = (modelOptions?.providers || [])
+                        .map((prov: any) => {
+                          const list = (prov.models || []).filter((m: string) =>
+                            !q || m.toLowerCase().includes(q) || String(prov.name || prov.slug || '').toLowerCase().includes(q)
                           );
-                        })}
-                      </View>
-                    ));
-                  })()}
-                </ScrollView>
-              )}
+                          return { ...prov, models: list };
+                        })
+                        .filter((p: any) => p.models.length > 0);
+                      if (!providers.length) {
+                        return <Text style={styles.mutedCenter}>{q ? `No models matching “${modelSearchQuery}”.` : 'No models available for this profile.'}</Text>;
+                      }
+                      const currentModel = sessionModelInfo?.model || modelInfo?.model;
+                      const currentProvider = sessionModelInfo?.provider || modelInfo?.provider;
+                      return providers.map((prov: any) => (
+                        <View key={prov.slug} style={styles.providerGroup}>
+                          <Text style={styles.providerHeader}>{prov.name}</Text>
+                          {prov.models.map((m: string) => {
+                            const isCur = m === currentModel && (!currentProvider || prov.slug === currentProvider);
+                            return (
+                              <Pressable
+                                key={m}
+                                accessibilityLabel={`${m} · ${prov.name || prov.slug}`}
+                                aria-pressed={isCur}
+                                style={({ pressed, hovered }: any) => [
+                                  styles.modelOptionItem,
+                                  isCur && styles.modelOptionSelected,
+                                  hovered && !isCur && { borderColor: colors.strokeStrong },
+                                  pressed && { opacity: 0.78, transform: [{ scale: 0.99 }] },
+                                ]}
+                                onPress={() => selectModel(prov.slug, m)}
+                              >
+                                <View style={{ flex: 1 }}>
+                                  <Text style={[styles.modelOptionTitle, isCur && { color: colors.primary }]}>{m}</Text>
+                                  <Text style={styles.modelOptionSub}>{prov.slug}</Text>
+                                </View>
+                                {isCur ? <Ionicons name="checkmark-circle" size={18} color={colors.primary} /> : <Ionicons name="chevron-forward" size={16} color={colors.faint} />}
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ));
+                    })()}
+                  </View>
+                )}
+              </ScrollView>
           </SmoothModal>
 
           {/* Profile Switcher Modal */}
@@ -1778,6 +1890,7 @@ export default function App() {
                     <Text style={styles.muted}>Pick the active profile for your working session.</Text>
                   </View>
                   <Pressable
+                    accessibilityLabel="Close profile switcher"
                     onPress={() => setProfileModalOpen(false)}
                     style={({ pressed, hovered }: any) => [
                       styles.iconButton,
@@ -1794,6 +1907,8 @@ export default function App() {
                     return (
                       <Pressable
                         key={p.name}
+                        accessibilityLabel={p.name}
+                        aria-pressed={isCur}
                         style={({ pressed, hovered }: any) => [
                           styles.modelOptionItem,
                           isCur && styles.modelOptionSelected,
@@ -1811,7 +1926,7 @@ export default function App() {
                     );
                   })}
                 </ScrollView>
-                <Button icon="add-outline" text="Create New Profile" secondary onPress={() => { setProfileModalOpen(false); setNewProfileModalOpen(true); }} />
+                <Button icon="add-outline" text="Create New Profile" secondary onPress={() => { setProfileError(''); setProfileModalOpen(false); setNewProfileModalOpen(true); }} />
           </SmoothModal>
 
           {/* Theme Preset Picker Modal */}
@@ -1828,6 +1943,7 @@ export default function App() {
                     <Text style={styles.muted}>Color palette &amp; appearance</Text>
                   </View>
                   <Pressable
+                    accessibilityLabel="Close theme picker"
                     onPress={() => setThemePickerOpen(false)}
                     style={({ pressed, hovered }: any) => [
                       styles.iconButton,
@@ -1912,6 +2028,7 @@ export default function App() {
                 <View style={styles.rowBetween}>
                   <Text style={styles.sectionTitle}>New Profile</Text>
                   <Pressable
+                    accessibilityLabel="Close new profile dialog"
                     onPress={() => setNewProfileModalOpen(false)}
                     style={({ pressed, hovered }: any) => [
                       styles.iconButton,
@@ -1924,8 +2041,9 @@ export default function App() {
                 </View>
                 <Text style={styles.muted}>Create a new profile with its own memory, skills, and config.</Text>
                 <Label text="Profile Name" />
-                <Input value={newProfileName} onChangeText={setNewProfileName} placeholder="misal: coder / bot" autoCapitalize="none" />
-                <Button icon="add" text={creatingProfile ? "Creating..." : "Create Profile"} onPress={createProfile} />
+                <Input value={newProfileName} onChangeText={setNewProfileName} placeholder="e.g. my-work" autoCapitalize="none" accessibilityLabel="Profile name" onSubmitEditing={createProfile} />
+                {profileError ? <Text role="alert" style={styles.error}>{profileError}</Text> : null}
+                <Button disabled={creatingProfile || !newProfileName.trim()} icon="add" text={creatingProfile ? "Creating..." : "Create Profile"} onPress={createProfile} />
           </SmoothModal>
         </View>
       </SafeAreaView>
@@ -1938,7 +2056,6 @@ function Header({
   profile,
   status,
   active,
-  opsScreen,
   modelInfo,
   reasoningEffort,
   onModelPress,
@@ -1955,7 +2072,6 @@ function Header({
   profile: ConnectionProfile | null;
   status: Status;
   active: Tab;
-  opsScreen: OpsScreen;
   modelInfo?: any;
   reasoningEffort?: string;
   onModelPress?: () => void;
@@ -1970,6 +2086,7 @@ function Header({
   onSelectTab?: (t: Tab) => void;
 }) {
   const { colors, styles, isDark, toggleTheme, openThemePicker } = useTheme();
+  const { width } = useWindowDimensions();
   const activeNavTab = active === 'logs' || active === 'pulse' || active === 'settings' ? active : 'chat';
 
   return (
@@ -2024,7 +2141,7 @@ function Header({
           </Pressable>
         ) : null}
         <View style={styles.logoRow}>
-          <Text style={styles.logoText}>HERMES COCKPIT</Text>
+          <Text style={[styles.logoText, width < 360 && { fontSize: 10, letterSpacing: 0.5 }]}>HERMES COCKPIT</Text>
         </View>
       </View>
 
@@ -2036,6 +2153,8 @@ function Header({
             return (
               <Pressable
                 key={t.id}
+                aria-pressed={isActive}
+                accessibilityLabel={t.label}
                 onPress={() => onSelectTab(t.id)}
                 style={({ pressed, hovered }: any) => [
                   styles.headerCenterNavBtn,
@@ -2084,25 +2203,25 @@ function Header({
   );
 }
 
-function ConnectScreen({ isDesktop, profiles, active, status, error, statusPayload, onSelect, onSave, onDelete }: any) {
+function ConnectScreen({ isDesktop, profiles, active, status, error, onSelect, onSave, onDelete }: any) {
   const { colors, styles } = useTheme();
   const [name, setName] = useState(active?.name || 'Hermes Agent');
-  const [baseUrl, setBaseUrl] = useState(active?.baseUrl || '');
+  const defaultUrl = Platform.OS === 'web' ? window.location.origin : '';
+  const [baseUrl, setBaseUrl] = useState(active?.baseUrl || defaultUrl);
   const [token, setToken] = useState(active?.token || '');
   const [username, setUsername] = useState(active?.username || '');
   const [password, setPassword] = useState(active?.password || '');
   const [advanced, setAdvanced] = useState(false);
   useEffect(() => {
-    if (active) {
-      setName(active.name);
-      setBaseUrl(active.baseUrl);
-      setToken(active.token || '');
-      setUsername(active.username || '');
-      setPassword(active.password || '');
-    }
-  }, [active]);
-  const save = () => onSave({
-    id: active?.id || makeId(),
+    setName(active?.name || 'Hermes Agent');
+    setBaseUrl(active?.baseUrl || defaultUrl);
+    setToken(active?.token || '');
+    setUsername(active?.username || '');
+    setPassword(active?.password || '');
+  }, [active, defaultUrl]);
+  const canConnect = !!baseUrl.trim() && status !== 'testing';
+  const save = () => canConnect && onSave({
+    id: active?.baseUrl === normalizeBaseUrl(baseUrl) ? active.id : makeId(),
     name: name.trim() || 'Hermes Agent',
     baseUrl: normalizeBaseUrl(baseUrl),
     token: token.trim(),
@@ -2115,27 +2234,51 @@ function ConnectScreen({ isDesktop, profiles, active, status, error, statusPaylo
 
   return <ScrollView contentContainerStyle={[styles.onboardingScreen, isDesktop && { maxWidth: 480, width: '100%', alignSelf: 'center' }]}>
     <View style={styles.hero}>
-      <Text style={styles.eyebrow}>Hermes Cockpit</Text>
-      <Text style={styles.heroTitle}>Pocket cockpit</Text>
-      <View style={styles.orbital}><View style={styles.orbitalRing} /><View style={[styles.orbitalRing, styles.orbitalRingTilt]} /><Image source={{ uri: '/icon-192.png' }} style={styles.orbitalLogo} /></View>
-      <Text style={styles.sectionTitle}>Connect to Hermes Cockpit</Text>
-      <Text style={styles.mutedCenter}>Sign in to your Hermes Agent instance.</Text>
+      <View style={styles.orbital}>
+        <View style={styles.orbitalRing} />
+        <View style={[styles.orbitalRing, styles.orbitalRingTilt]} />
+        <Image source={{ uri: '/icon-192.png' }} style={styles.orbitalLogo} />
+      </View>
+      <Text role="heading" style={styles.heroTitle}>Hermes Cockpit</Text>
+      <Text style={styles.mutedCenter}>Sign in to your Hermes Agent dashboard.</Text>
     </View>
     <Card>
-      <Label text="URL Dashboard" /><Input value={baseUrl} onChangeText={setBaseUrl} autoCapitalize="none" placeholder="http://<server-ip>:8088" />
-      <Label text="Username" /><Input value={username} onChangeText={setUsername} autoCapitalize="none" placeholder="username" />
-      <Label text="Password" /><Input value={password} onChangeText={setPassword} secureTextEntry placeholder="••••••••" />
-      <View style={{ height: 4 }} />
-      <Button icon="flash-outline" text={status === 'testing' ? 'Connecting...' : 'Connect to Hermes'} onPress={save} />
-      {error ? <Text style={styles.error}>{error}</Text> : null}
-      {statusPayload ? <Text style={styles.success}>REST OK · {safeText(statusPayload.version || statusPayload.hermes_version || 'Hermes')}</Text> : null}
-      <Pressable onPress={() => setAdvanced(v => !v)} style={({ pressed }: any) => [styles.advancedLink, pressed && { opacity: 0.7 }]}><Text style={styles.advancedText}>Other options</Text><Ionicons name={advanced ? 'chevron-up' : 'chevron-down'} size={16} color={colors.primary2} /></Pressable>
+      <Label text="Dashboard URL" />
+      <Input accessibilityLabel="Dashboard URL" value={baseUrl} onChangeText={(value: string) => {
+        setBaseUrl(value);
+        setToken('');
+        setPassword('');
+      }} autoCapitalize="none" autoCorrect={false} keyboardType="url" placeholder="http://server:8088" />
+      <Label text="Username" />
+      <Input accessibilityLabel="Username" autoComplete="username" value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} placeholder="Username" />
+      <Label text="Password" />
+      <Input accessibilityLabel="Password" autoComplete="current-password" value={password} onChangeText={setPassword} secureTextEntry placeholder="••••••••" returnKeyType="go" onSubmitEditing={save} />
+      {error ? <Text role="alert" style={styles.error}>{error}</Text> : null}
+      <Button icon="flash-outline" text={status === 'testing' ? 'Connecting…' : 'Connect to Hermes'} disabled={!canConnect} onPress={save} />
+      <Pressable aria-expanded={advanced} onPress={() => setAdvanced(v => !v)} style={({ pressed }: any) => [styles.advancedLink, pressed && { opacity: 0.7 }]}>
+        <Text style={styles.advancedText}>Other options</Text>
+        <Ionicons name={advanced ? 'chevron-up' : 'chevron-down'} size={16} color={colors.primary2} />
+      </Pressable>
       {advanced ? <View style={styles.advancedPanel}>
-        <Label text="Profile name" /><Input value={name} onChangeText={setName} placeholder="Hermes Agent" />
-        <Label text="Session token (optional)" /><Input value={token} onChangeText={setToken} autoCapitalize="none" secureTextEntry placeholder="Usually auto-discovered" />
+        <Label text="Profile name" /><Input accessibilityLabel="Profile name" value={name} onChangeText={setName} placeholder="Hermes Agent" />
+        <Label text="Session token (optional)" /><Input accessibilityLabel="Session token" value={token} onChangeText={setToken} autoCapitalize="none" secureTextEntry placeholder="Usually auto-discovered" onSubmitEditing={save} />
+        {Platform.OS === 'web' ? <Text style={styles.muted}>Manual tokens are kept only while this page is open.</Text> : null}
       </View> : null}
     </Card>
-    {profiles.length ? <Card><Text style={styles.sectionTitle}>Saved backends</Text>{profiles.map((p: ConnectionProfile) => <Pressable key={p.id} style={({ pressed, hovered }: any) => [styles.listItem, hovered && { borderColor: colors.strokeStrong }, pressed && { opacity: 0.78 }]} onPress={() => onSelect(p)}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{p.name}</Text><Text style={styles.listSub} numberOfLines={1}>{p.baseUrl} · {p.authMode || 'auto'}</Text></View><Pressable onPress={() => onDelete(p.id)} style={({ pressed }: any) => [styles.compactIcon, pressed && { opacity: 0.65 }]}><Ionicons name="trash-outline" size={16} color={colors.bad} /></Pressable></Pressable>)}</Card> : null}
+    {profiles.length ? <Card>
+      <Text style={styles.sectionTitle}>Saved backends</Text>
+      {profiles.map((p: ConnectionProfile) => (
+        <View key={p.id} style={styles.listItem}>
+          <Pressable style={{ flex: 1 }} onPress={() => onSelect(p)}>
+            <Text style={styles.listTitle}>{p.name}</Text>
+            <Text style={styles.listSub} numberOfLines={1}>{p.baseUrl} · {p.authMode || 'auto'}</Text>
+          </Pressable>
+          <Pressable accessibilityLabel={`Forget ${p.name}`} onPress={() => onDelete(p.id)} style={styles.iconButton}>
+            <Ionicons name="trash-outline" size={16} color={colors.bad} />
+          </Pressable>
+        </View>
+      ))}
+    </Card> : null}
   </ScrollView>;
 }
 
@@ -2271,27 +2414,37 @@ function smartMergeTranscript(committed: string, incoming: string): string {
   return `${c} ${inc}`;
 }
 
-function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible, openDrawerSignal, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
+function ChatScreen({ storageScope, openSessionRef, sessionTargetVersionRef, rest, rpc, getRpc, events, setEvents, currentProfileName, onProfilePress, onNewProfilePress, onNavigate, isDesktop, showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible, openDrawerSignal, activeTab, onSelectTab, chatTabAnimStyle, connected, status, activeSession, setActiveSession, activeRuntimeSession, setActiveRuntimeSession, messages, setMessages, modelInfo, sessionModelInfo, setSessionModelInfo, reasoningEffort, onModelPress, streamingReasoning, setStreamingReasoning, flushReasoningBuffer, sessionReasoningMapRef, activeSessionRef, messagesRef, onReconnect, onPendingPrompts }: any) {
   const { colors, styles, isDark } = useTheme();
+  const { width } = useWindowDimensions();
   const sidebarSearchRef = useRef<any>(null);
+  const focusSearchOnOpen = useRef(false);
+
+  React.useLayoutEffect(() => {
+    if (!showDesktopSidebar) focusSearchOnOpen.current = false;
+    if (!focusSearchOnOpen.current || desktopSidebarHidden) return;
+    focusSearchOnOpen.current = false;
+    if (!openModalStack.length) sidebarSearchRef.current?.focus({ preventScroll: true });
+  }, [showDesktopSidebar, desktopSidebarHidden]);
 
   useEffect(() => {
     if (Platform.OS !== 'web' || !showDesktopSidebar || typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (openModalStack.length > 0) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (desktopSidebarHidden) {
+          focusSearchOnOpen.current = true;
           onEnsureDesktopSidebarVisible?.();
-          setTimeout(() => sidebarSearchRef.current?.focus?.(), 230);
         } else {
-          sidebarSearchRef.current?.focus?.();
+          sidebarSearchRef.current?.focus({ preventScroll: true });
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return listenForShortcut(onKeyDown);
   }, [showDesktopSidebar, desktopSidebarHidden, onEnsureDesktopSidebarVisible]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const sessionListRequest = useRef(0);
   const activeSessionObj = useMemo(() => sessions.find((s: SessionSummary) => sessionId(s) === activeSession), [sessions, activeSession]);
   // Model sesi menang atas model default profil — biar pill ikut sesi yang dibuka.
   const pillModel = sessionModelInfo?.model || (activeSessionObj?.model as string) || modelInfo?.model;
@@ -2313,35 +2466,23 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   }, [sessionModelInfo?.model, activeSession]);
 
   const [drawerVisible, setDrawerVisible] = useState(false);
-  const [sessionContext, setSessionContext] = useState<{ used: number; total: number; pct: number }>({
-    used: 0,
-    total: 1000000,
-    pct: 0,
-  });
+  const [sessionContext, setSessionContext] = useState<{ used: number; total: number; pct: number } | null>(null);
 
   const loadSessionContext = useCallback(async (sid?: string) => {
     const targetSid = sid || activeSession || activeRuntimeSession;
-    if (!targetSid) return;
+    if (!targetSid || !rest) return;
     try {
-      const prof = encodeURIComponent(currentProfileName || 'hermes-cockpit');
-      const res = await fetch(`/api/session-context?session_id=${encodeURIComponent(targetSid)}&profile=${prof}`, { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && typeof data.used === 'number') {
-          setSessionContext({
-            used: data.used,
-            total: data.total || 1000000,
-            pct: data.pct || 0,
-          });
-        }
+      const data = await rest.sessionContext(targetSid);
+      if (targetSid !== activeSessionRef.current || data?.available === false) return;
+      if (data && typeof data.used === 'number' && data.total > 0) {
+        setSessionContext({ used: data.used, total: data.total, pct: data.pct || 0 });
       }
     } catch {}
-  }, [activeRuntimeSession, activeSession, currentProfileName]);
+  }, [activeRuntimeSession, activeSession, rest]);
 
   useEffect(() => {
-    if (activeRuntimeSession || activeSession) {
-      void loadSessionContext();
-    }
+    setSessionContext(null);
+    if (activeSession) void loadSessionContext();
   }, [activeRuntimeSession, activeSession, loadSessionContext]);
   const drawerSlideAnim = useRef(new Animated.Value(0)).current;
   const [drawerMode, setDrawerMode] = useState<'chats' | 'cron'>('chats');
@@ -2357,6 +2498,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     return () => { alive = false; window.removeEventListener(TEXT_SCALE_EVENT, read); };
   }, []);
   const [prompt, setPrompt] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const sendingRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Active Pending Controls in Chat (Approvals & Clarify)
@@ -2426,7 +2569,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       if (approvalFlashTimer.current) clearTimeout(approvalFlashTimer.current);
       approvalFlashTimer.current = setTimeout(() => { setApprovalFlash(null); approvalFlashTimer.current = null; }, 3200);
     } catch (e: any) {
-      Alert.alert('Approval Error', e?.message || 'Failed to send approval response');
+      setErr(sessionError(e, 'Failed to send approval response.'));
     } finally {
       setRespondingControl(false);
       setApprovalChoicePending(null);
@@ -2437,7 +2580,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     const activeRpc = client || getRpc?.() || rpc;
     if (!activeRpc) throw new Error('Hermes WebSocket is not connected');
     const r: any = await activeRpc.resumeSession(sid);
-    onPendingPrompts?.(sid, r?.prompts);
+    if (activeRpc === getRpc()) onPendingPrompts?.(sid, r?.prompts);
     return r;
   };
 
@@ -2500,7 +2643,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       setClarifyAnswerText('');
       setClarifySelectedChoices([]);
     } catch (e: any) {
-      Alert.alert('Clarify Error', e?.message || 'Failed to send response');
+      setErr(sessionError(e, 'Failed to send response.'));
     } finally {
       setRespondingControl(false);
     }
@@ -2550,6 +2693,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
+  const [editError, setEditError] = useState('');
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [isListening, setIsListening] = useState(false);
   const isListeningRef = useRef(false);
@@ -2744,7 +2888,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   }, [activeModelName]);
 
   useEffect(() => {
-    loadMessageModels().then(saved => {
+    loadMessageModels(storageScope).then(saved => {
       if (saved) messageModelStoreRef.current = { ...saved, ...messageModelStoreRef.current };
     });
   }, []);
@@ -2763,7 +2907,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           }
         }
         if (changed) {
-          saveMessageModels(messageModelStoreRef.current).catch(() => undefined);
+          saveMessageModels(messageModelStoreRef.current, storageScope).catch(() => undefined);
         }
       }
       prevModelRef.current = modelInfo.model;
@@ -2777,7 +2921,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       const cur = last.model || activeModelName;
       if (cur && messageModelStoreRef.current[last.id] !== cur) {
         messageModelStoreRef.current[last.id] = cur;
-        saveMessageModels(messageModelStoreRef.current).catch(() => undefined);
+        saveMessageModels(messageModelStoreRef.current, storageScope).catch(() => undefined);
       }
     }
   }, [messages, activeModelName]);
@@ -2785,9 +2929,9 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(new Set());
 
   const syncRunningSessions = useCallback(async () => {
+    if (!rest) return;
     try {
-      const res = await fetch(`/api/active-sessions?profile=${encodeURIComponent(currentProfileName)}`);
-      const json = await res.json();
+      const json = await rest.activeSessions();
       if (Array.isArray(json?.active)) {
         setRunningSessionIds(new Set(json.active));
       }
@@ -2797,20 +2941,20 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             turnStartTimesRef.current[l.session_id] = l.acquired_at;
             try {
               if (typeof localStorage !== 'undefined') {
-                localStorage.setItem(`cockpit_turn_start_${l.session_id}`, String(l.acquired_at));
+                localStorage.setItem(`cockpit_turn_start_${storageScope}_${l.session_id}`, String(l.acquired_at));
               }
             } catch {}
           }
         }
       }
     } catch {}
-  }, [currentProfileName]);
+  }, [rest, storageScope]);
 
   const recordMessageModel = useCallback((msgId: string, modelName: string) => {
     if (!msgId || !modelName) return;
     if (messageModelStoreRef.current[msgId] === modelName) return;
     messageModelStoreRef.current[msgId] = modelName;
-    saveMessageModels(messageModelStoreRef.current).catch(() => undefined);
+    saveMessageModels(messageModelStoreRef.current, storageScope).catch(() => undefined);
   }, []);
 
   const fileInputRef = useRef<any>(null);
@@ -2945,7 +3089,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   };
 
 
-  const visibleMessages = messages.filter(isVisibleMessage);
+  const visibleMessages: Message[] = useMemo(() => messages.filter(isVisibleMessage), [messages]);
 
   const searchMatches = useMemo(() => {
     if (!searchOpen || !searchQuery.trim()) return [];
@@ -2968,6 +3112,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   const scrollToMatch = useCallback((targetIndex: number) => {
     if (!searchMatches.length) return;
     const clamped = (targetIndex + searchMatches.length) % searchMatches.length;
+    setHasSubmittedSearch(true);
     setSearchMatchIndex(clamped);
     const target = searchMatches[clamped];
     if (!target) return;
@@ -2998,8 +3143,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   }, [searchOpen, searchMatches, searchMatchIndex, visibleMessages.length, visibleCount]);
 
   const handleSearchSubmit = useCallback(() => {
-    if (!searchMatches.length) return;
     setHasSubmittedSearch(true);
+    if (!searchMatches.length) return;
     const nextIdx = hasSubmittedSearch ? (searchMatchIndex + 1) % searchMatches.length : 0;
     scrollToMatch(nextIdx);
   }, [searchMatches, hasSubmittedSearch, searchMatchIndex, scrollToMatch]);
@@ -3024,15 +3169,16 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     const lastMsg = visibleMessages[visibleMessages.length - 1];
     if (lastMsg?.role === 'assistant') charCount += (lastMsg.text?.length || 0);
     const toolOverhead = currentTurnToolCalls.length * 1150;
-    return Math.max(120, Math.round(charCount / 3.6) + toolOverhead);
+    return Math.max(1, Math.round(charCount / 3.6) + toolOverhead);
   }, [currentTurnToolCalls, streamingReasoning, visibleMessages]);
 
   const syncMessages = useCallback(async (retryCount = 0, force = false) => {
     if (!rest || !activeSession) return;
     const targetSid = activeSession;
+    const version = sessionTargetVersionRef.current;
     try {
-      const data = await fetchTranscript(rest, targetSid, force ? 0 : TRANSCRIPT_TTL_MS);
-      if (activeSessionRef?.current !== targetSid) return;
+      const data = await rest.transcript(targetSid, force);
+      if (version !== sessionTargetVersionRef.current || activeSessionRef?.current !== targetSid) return;
       const activeModel = pillModel || modelInfo?.model || 'Model';
       const normalized = normalizeMessages(data, activeModel, messageModelStoreRef.current);
       if (normalized && normalized.length > 0) {
@@ -3063,17 +3209,17 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           // Keep only recent local in-flight uncommitted prompts (e.g. submitted < 25s ago)
           const recentPending = prev.filter(p => {
             if (!isNaN(Number(p.id))) return false; // already a server message
-            if (Date.now() - (p.at || 0) > 25000) return false; // expired
+            if (!p.retry && Date.now() - (p.at || 0) > 25000) return false;
             if (p.role === 'user') {
               const textP = p.text.trim();
-              return !normalized.some(n => n.role === 'user' && n.text.trim() === textP);
+              return !normalized.some(n => n.role === 'user' && n.text.trim() === textP && n.at >= p.at - 2000);
             }
             return false;
           });
 
           return [...sortedServerMessages, ...recentPending];
         });
-        saveMessageModels(messageModelStoreRef.current).catch(() => undefined);
+        saveMessageModels(messageModelStoreRef.current, storageScope).catch(() => undefined);
       }
       void loadSessionContext(targetSid);
     } catch {}
@@ -3086,8 +3232,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       if (!activeSession || !rest) return;
       try {
         // Probe server-side active sessions lease
-        const res = await fetch(`/api/active-sessions?profile=${encodeURIComponent(currentProfileName)}`);
-        const json = await res.json();
+        const json = await rest.activeSessions();
+        if (activeSessionRef.current !== activeSession) return;
         const activeIds: string[] = Array.isArray(json?.active) ? json.active : [];
         if (activeIds.includes(activeSession)) {
           setBusy(true);
@@ -3099,7 +3245,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               turnStartTimesRef.current[l.session_id] = l.acquired_at;
               try {
                 if (typeof localStorage !== 'undefined') {
-                  localStorage.setItem(`cockpit_turn_start_${l.session_id}`, String(l.acquired_at));
+                  localStorage.setItem(`cockpit_turn_start_${storageScope}_${l.session_id}`, String(l.acquired_at));
                 }
               } catch {}
             }
@@ -3108,6 +3254,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
         // Restore any live reasoning from newest tail
         const tail = await rest.sessionTail(activeSession, 5);
+        if (activeSessionRef.current !== activeSession) return;
         const rows: any[] = Array.isArray(tail?.messages) ? tail.messages : (Array.isArray(tail?.data) ? tail.data : []);
         if (rows.length > 0) {
           const lastWithReasoning = [...rows].reverse().find(r => r.reasoning || r.reasoning_content);
@@ -3182,8 +3329,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         // 1. Live probe backend turn leases
         let isHoldingBackendLease = false;
         try {
-          const leaseRes = await fetch(`/api/active-sessions?profile=${encodeURIComponent(currentProfileName)}`);
-          const leaseJson = await leaseRes.json();
+          const leaseJson = await rest.activeSessions();
+          if (cancelled) return;
           const activeList: string[] = Array.isArray(leaseJson?.active) ? leaseJson.active : [];
           isHoldingBackendLease = activeList.includes(activeSession) || (activeRuntimeSession ? activeList.includes(activeRuntimeSession) : false);
           setRunningSessionIds(new Set(activeList));
@@ -3194,7 +3341,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                 turnStartTimesRef.current[l.session_id] = l.acquired_at;
                 try {
                   if (typeof localStorage !== 'undefined') {
-                    localStorage.setItem(`cockpit_turn_start_${l.session_id}`, String(l.acquired_at));
+                    localStorage.setItem(`cockpit_turn_start_${storageScope}_${l.session_id}`, String(l.acquired_at));
                   }
                 } catch {}
               }
@@ -3293,7 +3440,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           const dur = thinkingSecondsRef.current || (currentTurnStart > 0 ? Math.round(turnAge / 1000) : 0);
           if (dur > 0 && lastTailRow?.id) {
             messageDurationStoreRef.current[lastTailRow.id] = dur;
-            try { if (typeof localStorage !== 'undefined') localStorage.setItem(`cockpit_dur_${lastTailRow.id}`, String(dur)); } catch {}
+            try { if (typeof localStorage !== 'undefined') localStorage.setItem(`cockpit_dur_${storageScope}_${lastTailRow.id}`, String(dur)); } catch {}
           }
           setBusy(false);
           setStreamingReasoning?.('');
@@ -3326,7 +3473,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   const isHoldingLease = runningSessionIds.has(activeSession) || (activeRuntimeSession ? runningSessionIds.has(activeRuntimeSession) : false);
 
   const liveActivity = useMemo(() => {
-    const sessionEvents = ((events || []) as HermesEvent[]).filter(e => 
+    const sessionEvents = ((events || []) as HermesEvent[]).filter(e =>
       e.session_id ? (e.session_id === activeSession || e.session_id === activeRuntimeSession) : false
     );
     const currentTurnStart = Math.max(
@@ -3363,7 +3510,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       turnStartTimesRef.current[activeSession] || 0,
       turnStartTimesRef.current[activeRuntimeSession] || 0
     );
-    const isSessionLeaseActive = runningSessionIds.has(activeSession) || (activeRuntimeSession ? runningSessionIds.has(activeRuntimeSession) : false);
 
     // Event WS itu live (bukan transcript basi), jadi grace window TIDAK boleh dipakai
     // di sini: kalau ditahan, effect ini tak pernah re-run setelah grace lewat dan
@@ -3381,10 +3527,10 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
       if (terminalEvent) {
         const dur = thinkingSecondsRef.current || (currentTurnStart > 0 ? Math.round((Date.now() - currentTurnStart) / 1000) : 0);
-        const lastMsg = visibleMessages[visibleMessages.length - 1];
+        const lastMsg = messagesRef.current.at(-1);
         if (dur > 0 && lastMsg?.id) {
           messageDurationStoreRef.current[lastMsg.id] = dur;
-          try { if (typeof localStorage !== 'undefined') localStorage.setItem(`cockpit_dur_${lastMsg.id}`, String(dur)); } catch {}
+          try { if (typeof localStorage !== 'undefined') localStorage.setItem(`cockpit_dur_${storageScope}_${lastMsg.id}`, String(dur)); } catch {}
         }
         // Tandai turn ini tuntas: poller DB tidak boleh menghidupkan busy lagi.
         if (currentTurnStart > 0) terminalTurnStartRef.current = currentTurnStart;
@@ -3402,7 +3548,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       // Reload drawer sessions list silently, NEVER clear busy mid-turn!
       loadSessionsRef.current?.(true, DRAWER_MIN_VISIBLE_SESSIONS, 'chats')?.catch?.(() => undefined);
     }
-  }, [events, syncMessages, activeSession, activeRuntimeSession, visibleMessages, runningSessionIds, clearQueuedProbe]);
+  }, [events, syncMessages, activeSession, activeRuntimeSession, clearQueuedProbe]);
 
   // Sinkronkan pil `Queued:` langsung dari snapshot `session.info.pending`.
   // Hermes selalu insert admission baru sebagai 'queued' dulu (~20-40ms di sesi idle),
@@ -3470,7 +3616,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   useEffect(() => { thinkingSecondsRef.current = thinkingSeconds; }, [thinkingSeconds]);
 
   const recentEvents = ((events || []) as HermesEvent[]).slice(0, 20);
-  const sessionRecentEvents = recentEvents.filter(e => 
+  const sessionRecentEvents = recentEvents.filter(e =>
     e.session_id ? (e.session_id === activeSession || e.session_id === activeRuntimeSession) : false
   );
   const currentTurnStart = Math.max(
@@ -3512,25 +3658,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     if (activeSession === sid && isBusyOrActive) return true;
     return runningSessionIds.has(sid);
   }, [activeSession, isBusyOrActive, runningSessionIds]);
-
-  const totalSessionTokens = useMemo(() => {
-    let sum = 0;
-    for (const m of visibleMessages) {
-      if (m.tokenCount && m.tokenCount > 0) {
-        sum += m.tokenCount;
-      } else {
-        const parts = m.parts || [];
-        const nonText = parts.filter((p: any) => p.kind !== 'text') as NonTextPart[];
-        sum += estimateActionTokens(nonText, m.text);
-      }
-    }
-    if (isBusyOrActive) {
-      sum += liveTurnTokens;
-    }
-    return sum;
-  }, [visibleMessages, isBusyOrActive, liveTurnTokens]);
-
-
 
   const soundReadyRef = useRef(false);
   useEffect(() => {
@@ -3601,6 +3728,9 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     lastClaimedAdmissionRef.current = '';
     setShowJumpToLatest(false);
     setQueuedAdmission(null);
+    setSearchOpen(false);
+    setSearchQuery('');
+    setHasSubmittedSearch(false);
     if (allClearTimerRef.current) {
       clearTimeout(allClearTimerRef.current);
       allClearTimerRef.current = null;
@@ -3608,12 +3738,12 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
   }, [activeSession, clearQueuedProbe]);
 
   useEffect(() => {
-    if (searchOpen) {
-      try {
-        scrollRef.current?.scrollTo({ y: 0, animated: false });
-      } catch {}
-    }
-  }, [searchOpen, searchQuery]);
+    if (!searchOpen || Platform.OS !== 'web') return;
+    const closeSearch = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !openModalStack.length && !event.defaultPrevented) setSearchOpen(false);
+    };
+    return listenForShortcut(closeSearch);
+  }, [searchOpen]);
 
   const beaconPulse = useRef(new Animated.Value(0.4)).current;
   useEffect(() => {
@@ -3641,7 +3771,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         let savedStart = 0;
         try {
           if (typeof localStorage !== 'undefined') {
-            savedStart = Number(localStorage.getItem(`cockpit_turn_start_${activeSession}`)) || 0;
+            savedStart = Number(localStorage.getItem(`cockpit_turn_start_${storageScope}_${activeSession}`)) || 0;
           }
         } catch {}
 
@@ -3667,7 +3797,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         delete turnStartTimesRef.current[activeSession];
         try {
           if (typeof localStorage !== 'undefined') {
-            localStorage.removeItem(`cockpit_turn_start_${activeSession}`);
+            localStorage.removeItem(`cockpit_turn_start_${storageScope}_${activeSession}`);
           }
         } catch {}
       }
@@ -3691,6 +3821,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           key={`calls-${key}`}
           parts={pendingCalls}
           tokens={tokens}
+          estimated={!nextMsg?.tokenCount}
           model={model}
         />
       );
@@ -3746,7 +3877,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         } else {
           try {
             if (typeof localStorage !== 'undefined' && message.id) {
-              const saved = Number(localStorage.getItem(`cockpit_dur_${message.id}`));
+              const saved = Number(localStorage.getItem(`cockpit_dur_${storageScope}_${message.id}`));
               if (saved > 0) {
                 turnDuration = saved;
                 messageDurationStoreRef.current[message.id] = saved;
@@ -3763,7 +3894,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                 turnDuration = sec;
                 if (message.id) {
                   messageDurationStoreRef.current[message.id] = sec;
-                  try { localStorage.setItem(`cockpit_dur_${message.id}`, String(sec)); } catch {}
+                  try { localStorage.setItem(`cockpit_dur_${storageScope}_${message.id}`, String(sec)); } catch {}
                 }
               }
             }
@@ -3786,7 +3917,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           isAnyMatch={isAnyMatch}
           onLayoutY={handleMessageLayout}
           duration={turnDuration}
-          onRetry={(text: string) => void submit(text)}
+          onRetry={() => void submit(message)}
         />
       );
     });
@@ -3814,22 +3945,31 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     loadSessionsRef.current = loadSessions;
     let offset = reset ? 0 : sessionOffset;
     if (!reset && (!sessionsHasMore || loadingSessions || loadingMoreSessions)) return;
-    reset ? setLoadingSessions(true) : setLoadingMoreSessions(true);
+    const request = ++sessionListRequest.current;
+    setLoadingSessions(reset);
+    setLoadingMoreSessions(!reset);
     try {
       const extra = mode === 'cron' ? 'source=cron' : 'exclude_sources=cron';
       const data = await rest.sessions(30, offset, 'include', extra);
+      if (sessionListRequest.current !== request) return;
       const batch = Array.isArray(data) ? data : data.sessions || [];
       const total = Array.isArray(data) ? undefined : data.total;
-      const merged = reset ? batch : appendUniqueSessions(sessions, batch);
-      setSessions(merged);
+      setSessions(prev => {
+        // Retain the other filter's rows so the active chat keeps its title.
+        const keep = reset ? prev.filter(s => isCronSession(s) !== (mode === 'cron')) : prev;
+        return appendUniqueSessions(keep, batch);
+      });
       setSessionOffset(offset + batch.length);
       setSessionsHasMore(batch.length === 30 && (typeof total !== 'number' || (offset + batch.length) < total));
     } finally {
-      reset ? setLoadingSessions(false) : setLoadingMoreSessions(false);
+      if (sessionListRequest.current === request) {
+        setLoadingSessions(false);
+        setLoadingMoreSessions(false);
+      }
     }
   };
   const refresh = async () => loadSessions(true, DRAWER_MIN_VISIBLE_SESSIONS, 'chats');
-  useEffect(() => { refresh().catch(e => setErr(e.message)); }, [rest]);
+  useEffect(() => { if (connected) refresh().catch(e => setErr(e.message)); }, [rest, connected]);
 
   const drawerCloseTimerRef = useRef<any>(null);
   const openDrawer = useCallback(() => {
@@ -3847,7 +3987,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         useNativeDriver: false,
       }).start();
     }
-    loadSessions(false, DRAWER_MIN_VISIBLE_SESSIONS, 'chats').catch(e => setErr(e.message));
+    loadSessions(true, DRAWER_MIN_VISIBLE_SESSIONS, 'chats').catch(e => setErr(e.message));
   }, [loadSessions, drawerSlideAnim, syncRunningSessions]);
 
   const lastDrawerSignalRef = useRef<number>(openDrawerSignal || 0);
@@ -3896,7 +4036,14 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     outputRange: [0, 1],
   });
 
-  const sessionTargetVersionRef = useRef(0);
+  // Only explicit navigation invalidates a pending send. The first prompt can
+  // acquire a new session ID of its own while its receipt is still in flight.
+  const changeChat = () => {
+    sendingRef.current = null;
+    setSubmitting(false);
+    setErr('');
+    return ++sessionTargetVersionRef.current;
+  };
 
   // Model per-sesi: /api/model/info dan session.resume -> info.model dua-duanya cuma
   // nampilin DEFAULT PROFIL (sama untuk semua sesi) — itu sebabnya pill dulu kelihatan
@@ -3916,7 +4063,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         if (!cancelled && m) {
           const found = m[1].replace(/\s*\(.*\)\s*$/, '').trim();
           if (found) {
-            setSessionModelInfo({ model: found });
+            setSessionModelInfo((prev: any) => ({ ...prev, model: found }));
           }
         }
         const ctxMatch = out.match(/\*\*Context:\*\*\s*(?:~)?([0-9,]+)\s*(?:\/\s*([0-9,]+))?/i);
@@ -3939,7 +4086,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       void syncMessages();
       return;
     }
-    const version = ++sessionTargetVersionRef.current;
+    const version = changeChat();
+    setBusy(false);
     setActiveSession(sid);
     setActiveRuntimeSession('');
 
@@ -3948,25 +4096,26 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     const targetModel = targetSession?.model ? String(targetSession.model) : null;
     setSessionModelInfo(targetModel ? { model: targetModel, provider: targetSession?.provider as string } : null);
 
-    void loadSessionContext(sid);
     flushReasoningBuffer?.('clear');
     setStreamingReasoning?.(sessionReasoningMapRef?.current?.[sid] || '');
     setMessages([]);
-    setLoadingMessages(true); setErr('');
+    setLoadingMessages(true);
     try {
       const sessionModel = targetModel || modelInfo?.model || 'Model';
 
       // 1. Instant path: fetch full messages via REST immediately
       if (rest) {
         try {
-          const data = await fetchTranscript(rest, sid);
+          const data = await rest.transcript(sid);
           if (sessionTargetVersionRef.current !== version) return;
           const fastNorm = normalizeMessages(data, sessionModel, messageModelStoreRef.current);
           if (fastNorm.length > 0) {
             setMessages(fastNorm);
             setLoadingMessages(false);
           }
-        } catch {}
+        } catch {
+          if (sessionTargetVersionRef.current !== version) return;
+        }
 
         if (!targetModel) {
           rest.sessionDetail(sid).then((detail: any) => {
@@ -3986,7 +4135,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         const stored = storedIdFromRpc(resumed) || sid;
         setActiveSession(stored);
         setActiveRuntimeSession(runtimeIdFromRpc(resumed));
-        void loadSessionContext(stored);
 
         const rModel = resumed?.info?.model || resumed?.model;
         if (rModel) {
@@ -4006,15 +4154,12 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             return rpcNorm;
           });
         }
-        saveLastSessionId(stored).catch(() => undefined);
-        saveMessageModels(messageModelStoreRef.current).catch(() => undefined);
+        saveLastSessionId(stored, storageScope).catch(() => undefined);
+        saveMessageModels(messageModelStoreRef.current, storageScope).catch(() => undefined);
       }
     } catch (e: any) {
       if (sessionTargetVersionRef.current !== version) return;
-      const msg = /not found|404/i.test(e.message)
-        ? 'Session not found or already deleted on the server.'
-        : e.message;
-      setErr(msg);
+      setErr(sessionError(e, 'Could not open this chat.'));
     } finally {
       if (sessionTargetVersionRef.current === version) {
         setLoadingMessages(false);
@@ -4022,9 +4167,12 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     }
   };
 
+  // Pulse and the sidebar must resume the same way, including prompt and model state.
+  React.useImperativeHandle(openSessionRef, () => openSession);
+
   const newSession = async () => {
-    if (!rpc) return;
-    const version = ++sessionTargetVersionRef.current;
+    if (!rpc || !connected) return;
+    const version = changeChat();
     setLoadingMessages(true);
     flushReasoningBuffer?.('clear');
     setStreamingReasoning?.('');
@@ -4035,12 +4183,13 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       const stored = storedIdFromRpc(r);
       const runtime = runtimeIdFromRpc(r);
       const sid = stored || runtime;
+      setBusy(false);
       setActiveSession(sid);
       setActiveRuntimeSession(runtime);
       setMessages([]);
       if (drawerVisible) closeDrawer();
       if (activeTab !== 'chat') onSelectTab?.('chat');
-      if (sid) saveLastSessionId(sid).catch(() => undefined);
+      if (sid) saveLastSessionId(sid, storageScope).catch(() => undefined);
       await refresh();
     } catch (e: any) {
       if (sessionTargetVersionRef.current !== version) return;
@@ -4131,7 +4280,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
   const runSlash = async (raw: string) => {
     const name = raw.trim().split(/\s+/)[0].toLowerCase();
-    const known = (label: string) => setInfoModal({ title: label, body: '' });
     switch (name) {
       case '/new':
       case '/clear':
@@ -4141,20 +4289,19 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         if (activeSession) openRename(activeSession, activeSessionTitle);
         return;
       case '/model':
-        onNavigate('ops', 'hub');
-        setInfoModal({ title: '/model', body: 'Pick a model from the selector above the message box.' });
+        await onModelPress();
         return;
       case '/status':
         await execSlashOnBackend(name, raw);
         return;
       case '/skills':
-        onNavigate('ops', 'skills');
+        onNavigate('settings', 'skills');
         return;
       case '/cron':
-        onNavigate('ops', 'cron');
+        onNavigate('settings', 'cron');
         return;
       case '/logs':
-        onNavigate('ops', 'logs');
+        onNavigate('logs');
         return;
       case '/stop':
       case '/interrupt':
@@ -4199,61 +4346,72 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
   const openRename = (id: string, title: string) => {
     if (!id) return;
+    setEditError('');
     setRenameValue(title || '');
     setRenameTarget({ id, title: title || '' });
   };
 
   const confirmDelete = async () => {
-    if (!rest || !deleteTarget) return;
-    setDeleting(true); setErr('');
+    if (!rest || !deleteTarget || deleting) return;
+    const version = sessionTargetVersionRef.current;
+    setDeleting(true); setEditError('');
     try {
       await rest.deleteSession(deleteTarget.id);
       setSessions((prev: SessionSummary[]) => prev.filter(s => sessionId(s) !== deleteTarget.id));
-      if (activeSession === deleteTarget.id) {
+      if (version === sessionTargetVersionRef.current && activeSession === deleteTarget.id) {
+        changeChat();
+        setBusy(false);
+        setLoadingMessages(false);
         setActiveSession(''); setActiveRuntimeSession(''); setSessionModelInfo(null); setMessages([]);
-        clearLastSessionId().catch(() => undefined);
+        clearLastSessionId(storageScope).catch(() => undefined);
       }
       setDeleteTarget(null);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (e: any) {
-      setErr(e.message);
+      setEditError(sessionError(e, 'Could not update this chat. Try again.'));
     } finally {
       setDeleting(false);
     }
   };
 
   const submitRename = async () => {
-    if (!rest || !renameTarget) return;
+    if (!rest || !renameTarget || renaming) return;
     const title = renameValue.trim();
     if (!title) return;
-    setRenaming(true); setErr('');
+    setRenaming(true); setEditError('');
     try {
       await rest.renameSession(renameTarget.id, title);
       setSessions((prev: SessionSummary[]) => prev.map(s => (sessionId(s) === renameTarget.id ? { ...s, title } : s)));
       setRenameTarget(null);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
     } catch (e: any) {
-      setErr(e.message);
+      setEditError(sessionError(e, 'Could not update this chat. Try again.'));
     } finally {
       setRenaming(false);
     }
   };
 
-  const submit = async (overrideText?: string, forwardSlash = false) => {
+  const submit = async (retryMessage?: Message) => {
+    const version = sessionTargetVersionRef.current;
+    if (sendingRef.current === version || loadingMessages || !connected || !rpc) return;
+    const retry = retryMessage?.retry;
+    const pendingAttachments = retry?.attachments ?? attachments;
     if (isListeningRef.current) {
       stopListening();
     }
-    const raw = (overrideText !== undefined ? overrideText : prompt).trim();
-    if (!rpc || (!raw && !attachments.length)) return;
-    if (!forwardSlash && raw.startsWith('/') && !attachments.length) {
+    const raw = (retry?.text ?? prompt).trim();
+    if (!raw && !pendingAttachments.length) return;
+    if (!retry && raw.startsWith('/') && !pendingAttachments.length) {
       setPrompt('');
       await runSlash(raw);
       return;
     }
-    if (busy && attachments.length) {
+    if (busy && pendingAttachments.length) {
       setErr('Attachments cannot be queued yet — send after this turn finishes.');
       return;
     }
+    sendingRef.current = version;
+    setSubmitting(true);
     let storedSid = activeSession;
     let runtimeSid = activeRuntimeSession;
     const wasBusyBeforeSubmit = busy;
@@ -4275,16 +4433,22 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     setStreamingReasoning?.('');
     flushReasoningBuffer?.('clear'); // buang sisa delta turn sebelumnya
     scrollToBottom(false);
-    let pendingId = ''; // id bubble user yang akan ditandai gagal kalau submit error
+    const pendingId = retryMessage?.id || makeId();
+    const submissionId = retry?.submissionId || globalThis.crypto?.randomUUID?.() || `cockpit-${pendingId}`;
+    const isCurrent = () => sessionTargetVersionRef.current === version;
     try {
-      const liveRpc = () => getRpc?.() || rpc;
+      const liveRpc = () => {
+        if (!isCurrent()) throw new Error('Chat changed during submission');
+        return getRpc?.() || rpc;
+      };
       const reattachSession = async (client: any) => {
         const r: any = storedSid ? await resumeSessionHydrated(storedSid, client) : await client.createSession();
+        if (!isCurrent()) throw new Error('Chat changed during submission');
         runtimeSid = runtimeIdFromRpc(r);
         storedSid = storedIdFromRpc(r) || storedSid || runtimeSid;
         setActiveRuntimeSession(runtimeSid);
         setActiveSession(storedSid);
-        if (storedSid) saveLastSessionId(storedSid).catch(() => undefined);
+        if (storedSid) saveLastSessionId(storedSid, storageScope).catch(() => undefined);
         return r;
       };
       const ensureSession = async () => {
@@ -4316,6 +4480,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           if (!client) throw new Error('Hermes WebSocket is not connected');
           return await action(client, runtimeSid);
         } catch (err: any) {
+          if (!isCurrent()) throw err;
           if (/not connected|not open|socket closed/i.test(err?.message)) {
             if (onReconnect) await onReconnect();
             const client = liveRpc();
@@ -4335,7 +4500,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
       // Upload / stage attachments via RPC if any
       const fileRefs: string[] = [];
-      const pendingAttachments = [...attachments];
       for (const att of pendingAttachments) {
         if (att.type === 'image') {
           await withSessionRetry((client, sid) => client.attachImageBytes(sid, att.name, att.base64));
@@ -4347,6 +4511,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         }
       }
 
+      if (!isCurrent()) return;
       const text = raw;
       const promptToSend = [...fileRefs, text].filter(Boolean).join('\n\n') || (pendingAttachments.some(a => a.type === 'image') ? 'Apa yang lo lihat di gambar ini?' : '');
       // Dipakai poller untuk memastikan baris `user` di transcript memang prompt KITA,
@@ -4357,12 +4522,18 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         ? (pendingAttachments.length ? `${pendingAttachments.map(a => `📎 ${a.name}`).join('\n')}\n\n${text}` : text)
         : pendingAttachments.map(a => `📎 ${a.name}`).join('\n');
 
-      pendingId = makeId();
-      const submissionId = (globalThis as any)?.crypto?.randomUUID?.() || `cockpit-${pendingId}`;
-      setMessages((m: Message[]) => [...m, { id: pendingId, role: 'user', text: userDisplay, parts: [{ kind: 'text', text: userDisplay }], at: Date.now() }]);
-      setPrompt('');
-      setAttachments([]);
+      const optimistic: Message = {
+        id: pendingId, role: 'user', text: userDisplay, parts: [{ kind: 'text', text: userDisplay }], at: Date.now(),
+      };
+      setMessages((prev: Message[]) => [...prev.filter(m => m.id !== pendingId), optimistic]);
+      if (!retry) {
+        setPrompt((draft: string) => draft === prompt ? '' : draft);
+        setAttachments(prev => prev.filter(item => !pendingAttachments.includes(item)));
+      }
       const receipt: any = await withSessionRetry((client, sid) => client.submitPrompt(sid, promptToSend, submissionId));
+      if (!isCurrent()) return;
+      // A sidebar refresh failure does not mean Hermes rejected the prompt.
+      void refresh().catch(() => undefined);
       // Prompt sudah diterima gateway: grace boleh lebih pendek, tapi tetap beri
       // ruang sampai baris user baru muncul di transcript.
       submitGraceUntilRef.current = Math.max(submitGraceUntilRef.current, Date.now() + 3000);
@@ -4378,7 +4549,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           // session.info sudah meng-claim admission ini sebelum response RPC pulang.
           pendingSubmitRef.current = null;
           armSafetyBusyTimer();
-          await refresh();
           return;
         }
         const trackedSid = storedSid || runtimeSid;
@@ -4393,7 +4563,6 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           // Turn lain memang sedang jalan: pulihkan turnStart turn aktif & jangan ganggu safety timer-nya.
           if (storedSid && prevTurnStart) turnStartTimesRef.current[storedSid] = prevTurnStart;
           setQueuedAdmission({ admission_id: admissionId, text: promptToSend });
-          await refresh();
           return;
         }
         // Sesi tampak idle: Hermes tetap return status 'queued' sebelum claim ~20-40ms.
@@ -4417,19 +4586,23 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             pendingSubmitRef.current = null;
           }
         }, 450);
-        await refresh();
         return;
       }
       clearQueuedProbe();
       pendingSubmitRef.current = null;
-      await refresh();
       armSafetyBusyTimer();
-    } catch(e:any){
-      setErr(e.message);
-      // Tandai bubble user yang gagal terkirim supaya jelas & bisa di-retry,
-      // bukan cuma error text di atas composer.
-      setMessages((m: Message[]) => m.map(x => x.id === pendingId ? { ...x, failed: true } : x));
-      setBusy(false);
+    } catch (e: any) {
+      if (!isCurrent()) return;
+      setErr(sessionError(e, 'Failed to send message.'));
+      setMessages((prev: Message[]) => prev.map(m => m.id === pendingId
+        ? { ...m, retry: { text: raw, attachments: pendingAttachments, submissionId } }
+        : m));
+      setBusy(wasBusyBeforeSubmit);
+    } finally {
+      if (sendingRef.current === version) {
+        sendingRef.current = null;
+        setSubmitting(false);
+      }
     }
   };
 
@@ -4439,38 +4612,30 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
     let cancelled = false;
 
     const restore = async () => {
+      const version = sessionTargetVersionRef.current;
       const curSession = activeSession || activeSessionRef?.current;
       const curMsgCount = Math.max(messages.length, messagesRef?.current?.length || 0);
-      if (curSession && curMsgCount > 0) return;
+      if (curSession || curMsgCount > 0) return;
 
       try {
-        const lastId = await loadLastSessionId();
+        const lastId = await loadLastSessionId(storageScope);
+        if (cancelled || version !== sessionTargetVersionRef.current) return;
+        // A saved chat may be older than the first page, or a runtime-only /new.
+        const raw = await rest.sessions(10, 0, 'include');
+        if (cancelled || version !== sessionTargetVersionRef.current) return;
+        const list = Array.isArray(raw) ? raw : (raw?.sessions || []);
         let targetId = lastId;
-
-        if (!targetId) {
-          const raw = await rest.sessions(10, 0, 'include');
-          const list = Array.isArray(raw) ? raw : (raw?.sessions || []);
-          const latest = list.find((s: any) => isUserFacingSession(s) && !isCronSession(s));
-          if (latest) {
-            targetId = sessionId(latest);
-          }
-        }
-
-        // Sesi hasil /new yang belum pernah dikirimi pesan cuma ada di runtime —
-        // nggak punya baris di DB, jadi nggak muncul di drawer dan id-nya nggak
-        // ketemu di daftar. Jangan buka chat hantu: pakai sesi nyata terbaru.
-        if (targetId && !cancelled) {
+        if (lastId && !list.some((s: SessionSummary) => sessionId(s) === lastId)) {
           try {
-            const raw = await rest.sessions(10, 0, 'include');
-            const list = Array.isArray(raw) ? raw : (raw?.sessions || []);
-            const exists = list.some((s: any) => sessionId(s) === targetId);
-            if (!exists) {
-              const latest = list.find((s: any) => isUserFacingSession(s) && !isCronSession(s));
-              targetId = latest ? sessionId(latest) : '';
-            }
-          } catch {}
+            const saved = await rest.sessionDetail(lastId);
+            if (!saved || !isUserFacingSession(saved)) targetId = null;
+          } catch { targetId = null; }
         }
-        if (targetId && !cancelled) {
+        if (!targetId) {
+          const latest = list.find((s: SessionSummary) => isUserFacingSession(s) && !isCronSession(s));
+          targetId = latest ? sessionId(latest) : null;
+        }
+        if (targetId && !cancelled && version === sessionTargetVersionRef.current && !activeSessionRef.current && sendingRef.current === null) {
           await openSession(targetId);
         }
       } catch {}
@@ -4544,6 +4709,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       ) : null}
       <Button
         text="New chat"
+        disabled={!connected}
         icon="add-outline"
         onPress={() => (isDrawer ? closeDrawer(() => { void newSession(); }) : void newSession())}
       />
@@ -4565,6 +4731,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       <View style={styles.sidebarSearchWrap}>
         <Ionicons name="search-outline" size={14} color={colors.muted} />
         <TextInput
+          accessibilityLabel={drawerMode === 'cron' ? 'Search cron' : 'Search sessions'}
           ref={isDrawer ? undefined : sidebarSearchRef}
           value={drawerQuery}
           onChangeText={setDrawerQuery}
@@ -4573,7 +4740,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           style={styles.chatSearchInput}
         />
         {drawerQuery ? (
-          <Pressable onPress={() => setDrawerQuery('')} hitSlop={8}>
+          <Pressable accessibilityLabel="Clear session search" onPress={() => setDrawerQuery('')} hitSlop={8}>
             <Ionicons name="close-circle" size={14} color={colors.muted} />
           </Pressable>
         ) : null}
@@ -4624,7 +4791,12 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               </View>
             );
           })}
-          {loadingMoreSessions ? <LoadingBlock label="Loading more…" compact /> : sessionsHasMore ? <Text style={styles.mutedCenter}>Scroll for more</Text> : null}
+          {!loadingSessions && !drawerSessions.length ? (
+            <Text style={[styles.mutedCenter, { paddingVertical: 14 }]}>
+              {drawerQuery.trim() ? 'No matching sessions.' : drawerMode === 'cron' ? 'No cron sessions yet.' : 'No chats yet.'}
+            </Text>
+          ) : null}
+          {loadingMoreSessions ? <LoadingBlock label="Loading more…" compact /> : sessionsHasMore ? <Button text="Load more sessions" secondary onPress={() => loadSessions(false).catch(e => setErr(e.message))} /> : null}
         </ScrollView>
       )}
     </>
@@ -4663,6 +4835,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               return (
                 <Pressable
                   key={t.id}
+                  aria-pressed={isActive}
+                  accessibilityLabel={t.label}
                   onPress={() => onSelectTab?.(t.id)}
                   style={({ pressed }: any) => [
                     styles.desktopNavBtn,
@@ -4698,6 +4872,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
       <View style={{ flex: 1, minWidth: 0 }}>
         <Pressable
           disabled={!activeSession}
+          accessibilityLabel={`Edit chat, ${activeSessionTitle}`}
           onPress={() => activeSession && openRename(activeSession, activeSessionTitle)}
           style={({ pressed }: any) => [styles.chatTitleRow, pressed && activeSession && { opacity: 0.7 }]}
         >
@@ -4712,11 +4887,11 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                 Disconnected
               </Text>
             </>
-          ) : (status === 'testing' && !rest) ? (
+          ) : !connected ? (
             <>
               <View style={[styles.statusIndicatorDot, { backgroundColor: isDark ? '#f59e0b' : '#d97706' }]} />
               <Text style={[styles.statusIndicatorText, { color: isDark ? '#fbbf24' : '#d97706' }]} numberOfLines={1}>
-                Connecting…
+                {wasConnectedRef.current ? 'Reconnecting…' : 'Connecting…'}
               </Text>
             </>
           ) : allClear ? (
@@ -4760,7 +4935,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             hovered && styles.iconButtonHover,
             pressed && { opacity: 0.65, transform: [{ scale: 0.94 }] },
           ]}
-          accessibilityLabel="Search chats"
+          accessibilityLabel={searchOpen ? "Close search" : "Search chats"}
+          aria-expanded={searchOpen}
         >
           <Ionicons name={searchOpen ? "close-outline" : "search-outline"} size={19} color={searchOpen ? colors.primary : colors.text} />
         </Pressable>
@@ -4790,7 +4966,9 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               setSearchMatchIndex(0);
               setHasSubmittedSearch(false);
             }}
+            accessibilityLabel="Search messages in this session"
             placeholder="Search messages in this session…"
+            blurOnSubmit={false}
             placeholderTextColor={colors.faint}
             style={styles.chatSearchInput}
             autoFocus
@@ -4799,6 +4977,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           />
           {searchQuery ? (
             <Pressable
+              accessibilityLabel="Clear message search"
               onPress={() => {
                 setSearchQuery('');
                 setHasSubmittedSearch(false);
@@ -4835,26 +5014,21 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           </View>
         ) : searchMatches.length === 1 ? (
           <View style={styles.chatSearchBadge}>
-            <Text style={styles.chatSearchBadgeText}>1 hasil</Text>
+            <Text style={styles.chatSearchBadgeText}>1 match</Text>
           </View>
-        ) : hasSubmittedSearch && searchQuery.trim() ? (
+        ) : searchQuery.trim() ? (
           <View style={styles.chatSearchBadge}>
-            <Text style={[styles.chatSearchBadgeText, { color: colors.muted }]}>0 hasil</Text>
+            <Text style={[styles.chatSearchBadgeText, { color: colors.muted }]}>No matches</Text>
           </View>
         ) : null}
       </View>
     ) : null}
     {err ? (
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingVertical: 6 }}>
-        <Text style={[styles.errorInline, { flex: 1, paddingHorizontal: 0, paddingBottom: 0 }]}>{err}</Text>
-        {lastSubmittedTextRef.current ? (
-          <Pressable
-            onPress={() => { setErr(''); void submit(lastSubmittedTextRef.current); }}
-            style={({ pressed }: any) => [{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: colors.bad }, pressed && { opacity: 0.65 }]}
-          >
-            <Text style={{ fontSize: 11.5, fontWeight: '700', color: colors.bad }}>Retry</Text>
-          </Pressable>
-        ) : null}
+        <Text role="alert" style={[styles.errorInline, { flex: 1, paddingHorizontal: 0, paddingBottom: 0 }]}>{err}</Text>
+        <Pressable accessibilityLabel="Dismiss error" style={styles.iconButton} onPress={() => setErr('')}>
+          <Ionicons name="close-outline" size={18} color={colors.muted} />
+        </Pressable>
       </View>
     ) : null}
     {!online || (wasConnectedRef.current && !connected && status !== 'testing' && status !== 'error') ? (
@@ -4976,10 +5150,10 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         <Text numberOfLines={1} style={{ flex: 1, fontSize: 11.5, color: colors.text }}>
           Queued: {queuedAdmission.text.slice(0, 70)}
         </Text>
-        <Pressable onPress={() => void steerQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, backgroundColor: isDark && colors.primary.toLowerCase() === '#3b82f6' ? '#2563eb' : colors.primary }, pressed && { opacity: 0.75 }]}>
+        <Pressable accessibilityLabel="Send queued message now" onPress={() => void steerQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, backgroundColor: isDark && colors.primary.toLowerCase() === '#3b82f6' ? '#2563eb' : colors.primary }, pressed && { opacity: 0.75 }]}>
           <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.primaryInk }}>Send now</Text>
         </Pressable>
-        <Pressable onPress={() => void cancelQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1, borderColor: colors.bad }, pressed && { opacity: 0.75 }]}>
+        <Pressable accessibilityLabel="Cancel queued message" onPress={() => void cancelQueuedNow()} style={({ pressed }: any) => [{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1, borderColor: colors.bad }, pressed && { opacity: 0.75 }]}>
           <Text style={{ fontSize: 10.5, fontWeight: '700', color: colors.bad }}>Cancel</Text>
         </Pressable>
       </View>
@@ -5011,7 +5185,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               <Ionicons name={att.type === 'image' ? 'image-outline' : 'document-text-outline'} size={15} color={colors.primary} />
               <Text style={styles.attachmentName} numberOfLines={1}>{att.name}</Text>
               <Text style={styles.attachmentSize}>({Math.round(att.size / 1024) || 1} KB)</Text>
-              <Pressable onPress={() => removeAttachment(att.id)} style={({ pressed }: any) => [styles.attachmentRemove, pressed && { opacity: 0.6 }]}>
+              <Pressable accessibilityLabel={`Remove ${att.name}`} onPress={() => removeAttachment(att.id)} style={({ pressed }: any) => [styles.attachmentRemove, pressed && { opacity: 0.6 }]}>
                 <Ionicons name="close" size={12} color={colors.muted} />
               </Pressable>
             </View>
@@ -5292,6 +5466,8 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         {/* Left: Model Selector */}
         {onModelPress ? (
           <Pressable
+            disabled={!connected}
+            accessibilityLabel={`Select AI model, ${shortModel}`}
             onPress={onModelPress}
             style={({ pressed, hovered }: any) => [
               styles.composerModelPill,
@@ -5307,7 +5483,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
         {/* Right: Session Context Window & Stop */}
         <View style={{ marginLeft: 'auto', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <View style={styles.sessionMetricsBadge} accessibilityLabel="Session Context Window">
+          {sessionContext ? <View style={styles.sessionMetricsBadge} accessibilityLabel="Session context window">
             <Text style={[styles.sessionMetricsText, TABULAR_NUMS_STYLE]}>
               {formatContextTokens(sessionContext.used)}
               <Text style={{ color: colors.faint }}> / </Text>
@@ -5316,7 +5492,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
                 <Text style={{ color: colors.faint, fontSize: 10 }}>{` · ${sessionContext.pct}%`}</Text>
               ) : null}
             </Text>
-          </View>
+          </View> : null}
 
           {busy || isThinking ? (
             <Pressable
@@ -5366,9 +5542,10 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         </Pressable>
         <TextInput
           nativeID="cockpit-composer-input"
+          accessibilityLabel="Message Hermes"
           value={prompt}
           onChangeText={setPrompt}
-          placeholder={attachments.length ? "Add a message…" : "Message Hermes…"}
+          placeholder={width < 360 ? "Message…" : attachments.length ? "Add a message…" : "Message Hermes…"}
           placeholderTextColor={colors.faint}
           style={styles.composerInput}
           multiline
@@ -5415,15 +5592,15 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
           onPress={() => void submit()}
           hitSlop={6}
           // Boleh kirim saat busy: gateway memasukkan pesan ke FIFO (status 'queued').
-          disabled={!connected || (!prompt.trim() && !attachments.length)}
+          disabled={submitting || loadingMessages || !connected || (!prompt.trim() && !attachments.length)}
           style={({ pressed }: any) => [
             styles.send,
-            (!connected || (!prompt.trim() && !attachments.length)) && { opacity: 0.42 },
+            (submitting || loadingMessages || !connected || (!prompt.trim() && !attachments.length)) && { opacity: 0.42 },
             pressed && connected && (prompt.trim() || attachments.length) && { opacity: 0.82, transform: [{ scale: 0.93 }] },
           ]}
           accessibilityLabel="Send message"
         >
-          <Ionicons name="send" color={colors.primaryInk} size={15} />
+          {submitting ? <ActivityIndicator size="small" color={colors.primaryInk} /> : <Ionicons name="send" color={colors.primaryInk} size={15} />}
         </Pressable>
       </View>
     </View>
@@ -5440,6 +5617,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
         <View style={styles.rowBetween}>
           <Text style={styles.sectionTitle}>Sessions</Text>
           <Pressable
+            accessibilityLabel="Close sessions"
             onPress={() => closeDrawer()}
             hitSlop={8}
             style={({ pressed, hovered }: any) => [
@@ -5464,6 +5642,7 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               return (
                 <Pressable
                   key={t.id}
+                  aria-pressed={isActive}
                   onPress={() => {
                     onSelectTab?.(t.id);
                     closeDrawer();
@@ -5499,15 +5678,16 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
     <SmoothModal
       visible={!!deleteTarget}
-      onRequestClose={() => setDeleteTarget(null)}
+      onRequestClose={() => { if (!deleting) setDeleteTarget(null); }}
       variant="dialog"
       scrimStyle={styles.drawerScrim}
       panelStyle={styles.renameModal}
     >
       <Text style={styles.sectionTitle}>Delete chat?</Text>
-      <Text style={styles.muted}>“{deleteTargetView?.title}” will be permanently deleted from Hermes. This cannot be undone.</Text>
+      {editError ? <Text role="alert" style={styles.error}>{editError}</Text> : null}
+      <Text style={styles.muted} numberOfLines={4}>“{deleteTargetView?.title}” will be permanently deleted from Hermes. This cannot be undone.</Text>
       <View style={styles.row}>
-        <Button text="Cancel" secondary onPress={() => setDeleteTarget(null)} />
+        <Button text="Cancel" secondary disabled={deleting} onPress={() => setDeleteTarget(null)} />
         <Pressable
           disabled={deleting}
           onPress={() => void confirmDelete()}
@@ -5521,16 +5701,17 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
 
     <SmoothModal
       visible={!!renameTarget}
-      onRequestClose={() => setRenameTarget(null)}
+      onRequestClose={() => { if (!renaming) setRenameTarget(null); }}
       variant="dialog"
       scrimStyle={styles.drawerScrim}
       panelStyle={styles.renameModal}
     >
-          <Text style={styles.sectionTitle}>Edit</Text>
+          <Text style={styles.sectionTitle}>Edit chat</Text>
           <Text style={styles.muted}>Rename this session or delete the conversation.</Text>
           <TextInput
             value={renameValue}
             onChangeText={setRenameValue}
+            accessibilityLabel="Chat title"
             placeholder="Chat title"
             placeholderTextColor={colors.faint}
             style={styles.renameInput}
@@ -5538,14 +5719,14 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
             returnKeyType="done"
             onSubmitEditing={() => void submitRename()}
           />
-          <View style={styles.rowBetween}>
-            <View style={styles.row}>
-              <Button text="Cancel" secondary onPress={() => setRenameTarget(null)} />
-              <Button text={renaming ? 'Saving…' : 'Save'} icon="checkmark-outline" onPress={() => void submitRename()} />
-            </View>
+          {editError ? <Text role="alert" style={styles.error}>{editError}</Text> : null}
+          <View style={[styles.row, { alignItems: 'center' }]}>
             <Pressable
+              disabled={renaming}
+              accessibilityLabel="Delete chat"
               onPress={() => {
                 if (renameTarget) {
+                  setEditError('');
                   setDeleteTarget(renameTarget);
                   setRenameTarget(null);
                 }
@@ -5555,6 +5736,10 @@ function ChatScreen({ rest, rpc, getRpc, events, setEvents, currentProfileName, 
               <Ionicons name="trash-outline" size={16} color={colors.bad} />
               <Text style={styles.deleteDangerText}>Delete</Text>
             </Pressable>
+            <View style={[styles.row, { marginLeft: 'auto' }]}>
+              <Button text="Cancel" secondary disabled={renaming} onPress={() => setRenameTarget(null)} />
+              <Button text={renaming ? 'Saving…' : 'Save'} disabled={renaming || !renameValue.trim()} onPress={() => void submitRename()} />
+            </View>
           </View>
     </SmoothModal>
   </View>;
@@ -5798,7 +5983,7 @@ const MessageBubble = memo(function MessageBubble({
   isAnyMatch?: boolean;
   onLayoutY?: (id: string, y: number) => void;
   duration?: number;
-  onRetry?: (text: string) => void;
+  onRetry?: () => void;
 }) {
   const { colors, styles, isDark } = useTheme();
   const [copiedMsg, setCopiedMsg] = useState(false);
@@ -5840,7 +6025,7 @@ const MessageBubble = memo(function MessageBubble({
         nativeID={`msg-${message.id}`}
         onLayout={(e) => onLayoutY?.(message.id, e.nativeEvent.layout.y)}
       >
-        <ActivitySummaryLine parts={allToolParts} tokens={actionTokens} model={actionModel} duration={duration} />
+        <ActivitySummaryLine parts={allToolParts} tokens={actionTokens} estimated={!message.tokenCount} model={actionModel} duration={duration} />
       </View>
     );
   }
@@ -5916,13 +6101,13 @@ const MessageBubble = memo(function MessageBubble({
         ))}
         {!textParts.length && !allToolParts.length ? <Text style={styles.muted}>Nothing to display.</Text> : null}
 
-        {message.failed ? (
+        {message.retry ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 }}>
             <Ionicons name="alert-circle" size={13} color={colors.bad} />
             <Text style={{ fontSize: 10.5, fontWeight: '600', color: colors.bad, flex: 1 }}>Failed to send</Text>
             {onRetry ? (
               <Pressable
-                onPress={() => onRetry(message.text)}
+                onPress={onRetry}
                 hitSlop={6}
                 style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.bad }}
               >
@@ -5955,6 +6140,7 @@ const MessageBubble = memo(function MessageBubble({
           <ActivitySummaryLine
             parts={allToolParts}
             tokens={actionTokens}
+            estimated={!message.tokenCount}
             model={actionModel}
             duration={duration}
           />
@@ -6017,18 +6203,20 @@ function estimateActionTokens(parts: NonTextPart[] = [], text = '', rawTokenCoun
     charCount += (p.name?.length || 0) + (p.summary?.length || 0) + (p.detail?.length || 0);
   }
   const toolOverhead = parts.length * 1150;
-  return Math.max(120, Math.round(charCount / 3.6) + toolOverhead);
+  return Math.max(1, Math.round(charCount / 3.6) + toolOverhead);
 }
 
 function ActivitySummaryLine({
   parts,
   tokens,
+  estimated = false,
   model,
   isLive = false,
   duration,
 }: {
   parts: NonTextPart[];
-  tokens?: number;
+  tokens: number;
+  estimated?: boolean;
   model?: string;
   isLive?: boolean;
   duration?: number;
@@ -6036,8 +6224,7 @@ function ActivitySummaryLine({
   const { colors, styles, isDark } = useTheme();
   const toolCount = parts.filter(p => p.kind === 'tool' || p.kind === 'skill').length;
   const toolText = toolCount > 0 ? `${toolCount} Tool${toolCount === 1 ? '' : 's'}` : '';
-  const calculatedTokens = typeof tokens === 'number' && tokens > 0 ? tokens : estimateActionTokens(parts);
-  const tokenText = formatActionTokens(calculatedTokens);
+  const tokenText = (estimated || isLive ? '~' : '') + formatActionTokens(tokens);
   const modelText = formatActionModel(model);
   const durationText = duration && duration > 0 ? `Thought For ${formatThoughtDuration(duration)}` : '';
 
@@ -6048,7 +6235,7 @@ function ActivitySummaryLine({
     modelText,
   ].filter(Boolean);
 
-  const mainSummary = summaryItems.join(' - ');
+  const mainSummary = summaryItems.join(' · ');
 
   return (
     <View style={styles.actionSummaryRow}>
@@ -6075,7 +6262,6 @@ function ToolCallCard({ part }: { part: NonTextPart }) {
   </View>;
 }
 
-let cachedDeliveredPulse: PulseItem[] = [];
 
 function SubScreenBackBar({ onBack, label = 'Back to Settings' }: { onBack?: () => void; label?: string }) {
   const { colors, styles } = useTheme();
@@ -6107,9 +6293,13 @@ function SubScreenBackBar({ onBack, label = 'Back to Settings' }: { onBack?: () 
   );
 }
 
-function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setActiveRuntimeSession, setMessages, setTab, setOpsScreen, onBack }: any) {
+function PulseScreen({ rest, onOpenChat, onBack }: {
+  rest: HermesRestClient | null;
+  onOpenChat: (id: string) => void;
+  onBack?: () => void;
+}) {
   const { colors, styles } = useTheme();
-  const [delivered, setDelivered] = useState<PulseItem[]>(() => cachedDeliveredPulse);
+  const [delivered, setDelivered] = useState<PulseItem[]>([]);
   const [selected, setSelected] = useState<PulseItem | null>(null);
   const selectedView = useModalSnapshot(selected);
   const [err, setErr] = useState('');
@@ -6123,7 +6313,7 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
     if (!rest) return;
     const nextOffset = reset ? 0 : offset;
     if (!reset && (!hasMore || loading || loadingMore)) return;
-    reset ? (!cachedDeliveredPulse.length && setLoading(true)) : setLoadingMore(true);
+    reset ? setLoading(true) : setLoadingMore(true);
     try {
       const data = await rest.sessions(PULSE_SESSION_PAGE_SIZE, nextOffset, 'include', 'source=cron');
       const sessions = Array.isArray(data) ? data : data.sessions || [];
@@ -6161,7 +6351,6 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
         const byId = new Map<string, PulseItem>();
         for (const item of (reset && !prev.length ? out : [...prev, ...out])) byId.set(item.id, item);
         const sorted = Array.from(byId.values()).sort((a, b) => b.at - a.at);
-        cachedDeliveredPulse = sorted.slice(0, 40);
         return sorted;
       });
       const advanced = nextOffset + sessions.length;
@@ -6173,18 +6362,11 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
     }
   };
   useEffect(() => { loadPulse(true).catch(e => setErr(e.message)); }, [rest]);
-  const openChat = async (item: PulseItem) => {
+  const openChat = (item: PulseItem) => {
     if (!item.sourceId) return;
-    setActiveSession(item.sourceId);
-    setActiveRuntimeSession('');
-    try {
-      const raw = await rest?.sessionMessages(item.sourceId);
-      if (raw) setMessages(normalizeMessages(raw));
-    } catch {}
     setSelected(null);
-    setTab('chat');
+    onOpenChat(item.sourceId);
   };
-  const openOps = () => { setOpsScreen('cron'); setTab('ops'); };
   const shown = delivered;
   const renderActions = (item: PulseItem) => (
     <>
@@ -6227,6 +6409,7 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
       <View style={styles.rowBetween}>
         <Text style={[styles.sectionTitle, { flex: 1 }]} numberOfLines={2}>{selectedView?.title}</Text>
         <Pressable
+          accessibilityLabel="Close brief"
           onPress={() => setSelected(null)}
           style={({ pressed, hovered }: any) => [
             styles.iconButton,
@@ -6246,24 +6429,23 @@ function PulseScreen({ rest, rpc, events, activeSession, setActiveSession, setAc
   </>;
 }
 
-let cachedArtifacts: ArtifactItem[] = [];
 
 function ArtifactsScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: () => void }) {
   const { colors, styles } = useTheme();
-  const [items, setItems] = useState<ArtifactItem[]>(() => cachedArtifacts);
+  const [items, setItems] = useState<ArtifactItem[]>([]);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [artifactOffset, setArtifactOffset] = useState(0);
   const [hasMore, setHasMore] = useState(true);
-  const seenRef = useRef(new Set<string>(cachedArtifacts.map(i => `${i.kind}:${i.value}`)));
+  const seenRef = useRef(new Set<string>());
   const loadPage = async (reset = false) => {
     if (!rest) return;
     const offset = reset ? 0 : artifactOffset;
     if (!reset && (!hasMore || loading || loadingMore)) return;
-    reset ? (!cachedArtifacts.length && setLoading(true)) : setLoadingMore(true);
+    reset ? setLoading(true) : setLoadingMore(true);
     try {
-      if (reset && !cachedArtifacts.length) {
+      if (reset) {
         seenRef.current = new Set<string>();
         setItems([]);
       }
@@ -6272,7 +6454,7 @@ function ArtifactsScreen({ rest, onBack }: { rest: HermesRestClient | null; onBa
       const total = Array.isArray(data) ? undefined : data.total;
       const out: ArtifactItem[] = [];
 
-      const batch = sessions.filter(isUserFacingSession).slice(0, 8);
+      const batch = sessions.filter(isUserFacingSession);
       const results = await Promise.allSettled(
         batch.map(async (s: any) => {
           const sid = sessionId(s);
@@ -6307,7 +6489,6 @@ function ArtifactsScreen({ rest, onBack }: { rest: HermesRestClient | null; onBa
           if (!byKey.has(key)) byKey.set(key, item);
         }
         const sorted = Array.from(byKey.values()).sort((a, b) => b.at - a.at);
-        cachedArtifacts = sorted.slice(0, 60);
         return sorted;
       });
       const nextOffset = offset + sessions.length;
@@ -6409,21 +6590,18 @@ function ArtifactCard({ item }: { item: ArtifactItem }) {
   const { colors, styles } = useTheme();
   const [copied, setCopied] = useState(false);
   const icon: keyof typeof Ionicons.glyphMap = item.kind === 'image' ? 'image-outline' : item.kind === 'link' ? 'link-outline' : 'document-attach-outline';
-  const open = async () => {
-    if (item.canOpen && item.href.startsWith('http')) {
-      try {
-        await Linking.openURL(item.href);
-      } catch {
-        await Clipboard.setStringAsync(item.value);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      }
-    } else {
+  const [copyError, setCopyError] = useState(false);
+  const copy = async () => {
+    try {
       await Clipboard.setStringAsync(item.value);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setCopyError(false);
+    } catch {
+      setCopyError(true);
     }
+    setTimeout(() => { setCopied(false); setCopyError(false); }, 2000);
   };
+  const open = () => Linking.openURL(item.href).catch(copy);
   return (
     <Card>
       <View style={styles.rowBetween}>
@@ -6441,10 +6619,10 @@ function ArtifactCard({ item }: { item: ArtifactItem }) {
           <Button text="Open Link" icon="open-outline" secondary onPress={open} />
         ) : null}
         <Button
-          text={copied ? 'Tersalin!' : 'Copy path'}
+          text={copyError ? 'Copy failed' : copied ? 'Copied' : item.href.startsWith('http') ? 'Copy link' : 'Copy path'}
           icon={copied ? 'checkmark-outline' : 'copy-outline'}
           secondary
-          onPress={open}
+          onPress={copy}
         />
       </View>
     </Card>
@@ -6463,14 +6641,15 @@ function LogsScreen({ rest }: any) {
   const load = async (silent = false) => {
     if (!rest) return;
     if (!silent) setLoading(true);
-    setErr(''); setNotice('');
+    if (!silent) setNotice('');
     try {
       const data = await rest.logs(250);
       const raw = Array.isArray(data?.lines) ? data.lines : Array.isArray(data) ? data : [];
-      setLines(raw.map((line: any) => safeText(line)).reverse());
+      setErr('');
+      setLines(raw.map((line: any) => safeText(line).trimEnd()).reverse());
       setFile(safeText(data?.file));
     } catch (e: any) {
-      if (!silent) setErr(e.message);
+      setErr(e.message || 'Could not load logs.');
     } finally {
       if (!silent) setLoading(false);
     }
@@ -6487,7 +6666,7 @@ function LogsScreen({ rest }: any) {
 
   const copy = async () => {
     try {
-      await Clipboard.setStringAsync(lines.join(''));
+      await Clipboard.setStringAsync(lines.join('\n'));
       setNotice('Log copied to clipboard.');
     } catch (e: any) {
       setErr(e.message);
@@ -6507,6 +6686,9 @@ function LogsScreen({ rest }: any) {
           </View>
 
           <Pressable
+            role="switch"
+            aria-checked={live}
+            accessibilityLabel="Live log updates"
             onPress={() => setLive(prev => !prev)}
             style={({ pressed }: any) => [{ flexDirection: 'row', alignItems: 'center', gap: 8 }, pressed && { opacity: 0.75 }]}
           >
@@ -6517,12 +6699,12 @@ function LogsScreen({ rest }: any) {
           </Pressable>
         </View>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View style={[styles.rowBetween, { flexWrap: 'wrap' }]}>
+          <View style={styles.row}>
             <Button text="Refresh" secondary icon="refresh-outline" onPress={() => void load()} />
-            <Button text="Copy" secondary icon="copy-outline" onPress={() => void copy()} />
+            <Button text="Copy" disabled={!lines.length} secondary icon="copy-outline" onPress={() => void copy()} />
           </View>
-          <Text style={[styles.listSub, TABULAR_NUMS_STYLE]}>{lines.length} lines</Text>
+          <Text style={[styles.listSub, TABULAR_NUMS_STYLE]}>{lines.length} {lines.length === 1 ? 'line' : 'lines'}</Text>
         </View>
 
         {notice ? <Text style={styles.success}>{notice}</Text> : null}
@@ -6533,39 +6715,90 @@ function LogsScreen({ rest }: any) {
         <LoadingBlock label="Loading logs…" />
       ) : (
         <Card>
-          <Text style={styles.logText} selectable>{lines.join('') || 'No logs yet.'}</Text>
+          <Text style={styles.logText} selectable>{lines.join('\n') || 'No logs yet.'}</Text>
         </Card>
       )}
     </ScrollView>
   );
 }
 
-function OpsHubScreen({ setOpsScreen }: { setOpsScreen: (screen: OpsScreen) => void }) {
-  const { colors, styles } = useTheme();
-  const rows: { id: OpsScreen; title: string; sub: string; icon: keyof typeof Ionicons.glyphMap }[] = [
-    { id: 'skills', title: 'Skills', sub: 'Reusable toolsets and procedures', icon: 'library-outline' },
-    { id: 'mcp', title: 'Server MCP', sub: 'Tools and external integrations', icon: 'git-network-outline' },
-    { id: 'cron', title: 'Cron', sub: 'Pekerjaan otomatis terjadwal', icon: 'alarm-outline' },
-    { id: 'logs', title: 'Log', sub: 'Pantau log agen Hermes', icon: 'document-text-outline' }
-  ];
-  return <ScrollView contentContainerStyle={styles.screen}>
-    {rows.map(row => <Pressable key={row.id} onPress={() => setOpsScreen(row.id)} style={({ pressed, hovered }: any) => [styles.opsRow, hovered && { borderColor: colors.strokeStrong }, pressed && { opacity: 0.75, transform: [{ scale: 0.99 }] }]}>
-      <View style={styles.opsIcon}><Ionicons name={row.icon} size={21} color={colors.primary2} /></View>
-      <View style={{ flex: 1 }}><Text style={styles.listTitle}>{row.title}</Text><Text style={styles.listSub}>{row.sub}</Text></View>
-      <Ionicons name="chevron-forward" size={18} color={colors.muted} />
-    </Pressable>)}
-  </ScrollView>;
-}
-
 function SkillsScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: () => void }) {
-  const { colors, styles } = useTheme();
-  const [skills,setSkills]=useState<SkillInfo[]>([]); const [tools,setTools]=useState<ToolsetInfo[]>([]); const [query,setQuery]=useState(''); const [err,setErr]=useState(''); const [loading,setLoading]=useState(false);
-  const load=async()=>{ if(!rest)return; setLoading(true); try { const [s,t]=await Promise.all([rest.skills(), rest.toolsets()]); setSkills(Array.isArray(s)?s:[]); setTools(Array.isArray(t)?t:[]); } finally { setLoading(false); } };
-  useEffect(()=>{ load().catch(e=>setErr(e.message)); },[rest]);
-  const filtered=skills.filter(s=>`${s.name} ${s.description||''}`.toLowerCase().includes(query.toLowerCase()));
-  return <ScrollView contentContainerStyle={styles.screen}>
-    <SubScreenBackBar onBack={onBack} />
-    <Card><Text style={styles.sectionTitle}>Skills + tools</Text><Input value={query} onChangeText={setQuery} placeholder="Search skills…" />{err?<Text style={styles.error}>{err}</Text>:null}</Card>{loading ? <LoadingBlock label="Loading skills…" /> : <><Card><Text style={styles.sectionTitle}>Toolsets</Text>{tools.map(t=><ToggleRow key={t.name} title={safeText(t.name)} sub={`${safeText(t.tools?.length||0)} tools · ${safeText(t.provider||'default')}`} on={!!t.enabled} onPress={async()=>{ try { await rest?.toggleToolset(t.name,!t.enabled); await load(); } catch(e:any){ setErr(e.message); } }} />)}</Card><Card><Text style={styles.sectionTitle}>Skills</Text>{filtered.map(s=><ToggleRow key={s.name} title={safeText(s.name)} sub={safeText(s.description||s.category||'')} on={!!s.enabled} onPress={async()=>{ try { await rest?.toggleSkill(s.name,!s.enabled); await load(); } catch(e:any){ setErr(e.message); } }} />)}</Card></>}</ScrollView>;
+  const { styles } = useTheme();
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [tools, setTools] = useState<ToolsetInfo[]>([]);
+  const [query, setQuery] = useState('');
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(false);
+  const load = async () => {
+    if (!rest) return;
+    setLoading(true);
+    setErr('');
+    try {
+      const [s, t] = await Promise.all([rest.skills(), rest.toolsets()]);
+      setSkills(Array.isArray(s) ? s : []);
+      setTools(Array.isArray(t) ? t : []);
+    } catch (e: any) {
+      setErr(e.message || 'Could not load skills and toolsets.');
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => { void load(); }, [rest]);
+
+  const toggle = async (item: SkillInfo | ToolsetInfo, kind: 'skill' | 'toolset') => {
+    if (!rest || loading) return;
+    setLoading(true);
+    try {
+      if (kind === 'skill') await rest.toggleSkill(item.name, !item.enabled);
+      else await rest.toggleToolset(item.name, !item.enabled);
+      await load();
+    } catch (e: any) {
+      setErr(e.message || 'Could not update ' + item.name + '.');
+      setLoading(false);
+    }
+  };
+  const q = query.trim().toLowerCase();
+  const matches = (item: SkillInfo | ToolsetInfo) =>
+    [item.name, item.description, item.category, item.label].some(v => safeText(v).toLowerCase().includes(q));
+  const filteredSkills = skills.filter(matches);
+  const filteredTools = tools.filter(matches);
+  return (
+    <ScrollView contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
+      <SubScreenBackBar onBack={onBack} />
+      <Card>
+        <Text style={styles.sectionTitle}>Skills + tools</Text>
+        <Input accessibilityLabel="Search skills and toolsets" value={query} onChangeText={setQuery} placeholder="Search skills and toolsets…" />
+        {err ? <>
+          <Text role="alert" style={styles.error}>{err}</Text>
+          <Button text="Retry" secondary disabled={loading} onPress={load} />
+        </> : null}
+      </Card>
+      {loading ? <LoadingBlock label="Loading skills…" /> : <>
+        {filteredTools.length ? (
+          <Card>
+            <Text style={styles.sectionTitle}>Toolsets</Text>
+            {filteredTools.map(t => (
+              <ToggleRow key={t.name} title={safeText(t.label || t.name)}
+                sub={[t.tools?.length === 1 ? '1 tool' : (t.tools?.length || 0) + ' tools', safeText(t.platform_label || t.provider)].filter(Boolean).join(' · ')}
+                on={!!t.enabled} onPress={() => void toggle(t, 'toolset')} />
+            ))}
+          </Card>
+        ) : null}
+        {filteredSkills.length ? (
+          <Card>
+            <Text style={styles.sectionTitle}>Skills</Text>
+            {filteredSkills.map(s => (
+              <ToggleRow key={s.name} title={s.name} sub={safeText(s.description || s.category)}
+                on={!!s.enabled} onPress={() => void toggle(s, 'skill')} />
+            ))}
+          </Card>
+        ) : null}
+        {!err && !filteredSkills.length && !filteredTools.length ? (
+          <Card><Text style={styles.muted}>{q ? 'No matching skills or toolsets.' : 'No skills or toolsets available for this profile.'}</Text></Card>
+        ) : null}
+      </>}
+    </ScrollView>
+  );
 }
 
 function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: () => void }) {
@@ -6589,10 +6822,95 @@ function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: (
   const normalizeCatalog=(raw:any):McpCatalogEntry[]=>Array.isArray(raw)?raw:(Array.isArray(raw?.entries)?raw.entries:Array.isArray(raw?.servers)?raw.servers:Array.isArray(raw?.items)?raw.items:[]);
   const load=async()=>{ if(!rest)return; setLoading(true); setErr(''); try { const [s,c]=await Promise.all([rest.mcpServers(), rest.mcpCatalog().catch(()=>({ entries: [] })) as any]); setServers(normalizeServers(s)); setCatalog(normalizeCatalog(c)); } catch(e:any) { setErr(e.message); } finally { setLoading(false); } };
   useEffect(()=>{ load().catch(e=>setErr(e.message));},[rest]);
-  const create=async()=>{ if(!rest)return; setErr(''); setNotice(''); const serverName=name.trim(); if(!serverName){setErr('Nama server wajib diisi.'); return;} let parsedEnv:Record<string,string>={}; try{ const raw=env.trim()?JSON.parse(env):{}; if(!raw||typeof raw!=='object'||Array.isArray(raw)) throw new Error('Env must be a JSON object'); parsedEnv=raw; } catch(e:any){ setErr(`Invalid env JSON: ${e.message}`); return; } const body:any={ name: serverName }; if(transport==='http') body.url=url.trim(); else { body.command=command.trim(); body.args=args.split(/\s+/).map(a=>a.trim()).filter(Boolean); } if(auth.trim()) body.auth=auth.trim(); if(Object.keys(parsedEnv).length) body.env=parsedEnv; try{ await rest.createMcpServer(body); setName(''); setUrl(''); setCommand(''); setArgs(''); setAuth(''); setEnv('{}'); setNotice(`${serverName} added. Reload MCP or start a fresh session for the tools.`); await load(); } catch(e:any){ setErr(e.message); } };
-  const remove=(serverName:string)=>Alert.alert('Remove MCP server?', serverName, [{ text:'Cancel', style:'cancel' }, { text:'Remove', style:'destructive', onPress:()=>void (async()=>{ try{ await rest?.deleteMcpServer(serverName); setNotice(`Removed ${serverName}.`); await load(); } catch(e:any){ setErr(e.message); } })() }]);
-  const test=async(serverName:string)=>{ try{ setErr(''); setNotice(`Ngetes ${serverName}…`); const result=await rest?.testMcpServer(serverName); const count=Array.isArray(result?.tools)?result.tools.length:0; setNotice(result?.ok ? `${serverName} connected · ${count} tools` : `${serverName} failed: ${safeText(result?.error||'unknown error')}`); } catch(e:any){ setErr(e.message); } };
-  const install=async(entry:McpCatalogEntry)=>{ try{ setErr(''); setNotice(`Memasang ${entry.name}…`); await rest?.installMcp({ name: entry.name, enable: true }); setNotice(`${entry.name} installed. Add required env vars, then reload MCP/new turn.`); await load(); } catch(e:any){ setErr(e.message); } };
+  const [confirmRemove, setConfirmRemove] = useState('');
+  const [pending, setPending] = useState(false);
+  const [formError, setFormError] = useState('');
+
+  const create = async () => {
+    if (!rest || pending) return;
+    setFormError('');
+    setErr('');
+    setNotice('');
+    const serverName = name.trim();
+    const body: Record<string, unknown> = { name: serverName };
+    if (!serverName) return setFormError('Enter a server name.');
+    if (transport === 'http') {
+      if (!url.trim()) return setFormError('Enter the MCP server URL.');
+      body.url = url.trim();
+      if (auth.trim()) {
+        body.auth = 'header';
+        body.bearer_token = auth.trim();
+      }
+    } else {
+      if (!command.trim()) return setFormError('Enter a command.');
+      body.command = command.trim();
+      body.args = args.trim() ? args.trim().split(/\s+/) : [];
+      try {
+        const vars = JSON.parse(env.trim() || '{}');
+        if (!vars || Array.isArray(vars) || typeof vars !== 'object' ||
+            Object.values(vars).some(v => typeof v !== 'string')) throw new Error();
+        body.env = vars;
+      } catch {
+        return setFormError('Enter a JSON object with string values for the environment.');
+      }
+    }
+    setPending(true);
+    try {
+      await rest.createMcpServer(body);
+      setName('');
+      setUrl('');
+      setCommand('');
+      setArgs('');
+      setAuth('');
+      setEnv('{}');
+      setNotice(serverName + ' added. Start a new turn to use its tools.');
+      await load();
+    } catch (e: any) {
+      setFormError(e.message || 'Could not add this server.');
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const runAction = async (action: () => Promise<void>) => {
+    if (pending || !rest) return;
+    setErr('');
+    setNotice('');
+    setPending(true);
+    try {
+      await action();
+    } catch (e: any) {
+      setNotice('');
+      setErr(e.message || 'Could not update the MCP server.');
+    } finally {
+      setPending(false);
+    }
+  };
+  const remove = (serverName: string) => runAction(async () => {
+    if (confirmRemove !== serverName) return;
+    await rest?.deleteMcpServer(serverName);
+    setConfirmRemove('');
+    setExpanded('');
+    setNotice('Removed ' + serverName + '.');
+    await load();
+  });
+  const toggle = (server: McpServer) => runAction(async () => {
+    await rest?.setMcpEnabled(server.name, server.enabled === false);
+    await load();
+  });
+  const test = (serverName: string) => runAction(async () => {
+    setNotice('Testing ' + serverName + '…');
+    const result = await rest?.testMcpServer(serverName);
+    if (!result?.ok) throw new Error(safeText(result?.error) || 'Connection failed.');
+    const count = Array.isArray(result.tools) ? result.tools.length : 0;
+    setNotice(serverName + ' connected · ' + count + (count === 1 ? ' tool' : ' tools'));
+  });
+  const install = (entry: McpCatalogEntry) => runAction(async () => {
+    setNotice('Installing ' + entry.name + '…');
+    await rest?.installMcp({ name: entry.name, enable: true });
+    setNotice(entry.name + ' installed. Configure its environment before use.');
+    await load();
+  });
   const serverSub=(s:McpServer)=>`${safeText(s.transport || (s.url?'http':s.command?'stdio':'unknown'))}${s.url?` · ${s.url}`:s.command?` · ${s.command}`:''}${s.tools?` · ${Array.isArray(s.tools)?s.tools.length:'all'} tools`:''}`;
   const filteredCatalog = catalog.filter(e => {
     const q = catalogSearch.toLowerCase().trim();
@@ -6603,18 +6921,90 @@ function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: (
   return <ScrollView contentContainerStyle={styles.screen}>
     <SubScreenBackBar onBack={onBack} />
     {loading ? <LoadingBlock label="Loading MCP…" /> : <>
-      <Card><View style={styles.rowBetween}><Text style={styles.sectionTitle}>Server</Text><Text style={styles.listSub}>{servers.length} installed</Text></View>{err?<Text style={styles.error}>{err}</Text>:null}{notice?<Text style={notice.includes('failed')?styles.error:styles.success}>{notice}</Text>:null}{servers.length===0?<Text style={styles.muted}>No MCP servers installed yet.</Text>:servers.map(s=><View key={s.name} style={styles.compactListItem}><Pressable onPress={()=>setExpanded(expanded===s.name?'':s.name)} style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(s.name)}</Text><Text style={styles.listSub} numberOfLines={1}>{serverSub(s)}</Text></View><View style={[styles.statusDot, s.enabled===false && styles.statusDotOff]} /><Ionicons name="chevron-forward" size={18} color={colors.muted} /></Pressable>{expanded===s.name?<View style={styles.detailsPanel}>{s.env&&Object.keys(s.env).length?<Text style={styles.muted}>env: {Object.keys(s.env).join(', ')}</Text>:null}<View style={styles.row}><Button text="Test" secondary icon="flash-outline" onPress={()=>void test(s.name)}/><Button text={s.enabled===false?'Enable':'Disable'} secondary icon="power-outline" onPress={async()=>{await rest?.setMcpEnabled(s.name,s.enabled===false); await load();}}/><Button text="Delete" secondary icon="trash-outline" onPress={()=>remove(s.name)}/></View></View>:null}</View>)}</Card>
-      <Card><Text style={styles.sectionTitle}>Tambah server</Text><Label text="Name"/><Input value={name} onChangeText={setName} placeholder="filesystem"/><View style={styles.row}><Button text="HTTP" secondary={transport!=='http'} icon="globe-outline" onPress={()=>setTransport('http')}/><Button text="Stdio" secondary={transport!=='stdio'} icon="terminal-outline" onPress={()=>setTransport('stdio')}/></View>{transport==='http'?<><Label text="URL"/><Input value={url} onChangeText={setUrl} placeholder="https://example.com/mcp" autoCapitalize="none"/></>:<><Label text="Command"/><Input value={command} onChangeText={setCommand} placeholder="npx" autoCapitalize="none"/><Label text="Args"/><Input value={args} onChangeText={setArgs} placeholder="-y @modelcontextprotocol/server-filesystem" autoCapitalize="none"/></>}<Label text="Auth header/value (optional)"/><Input value={auth} onChangeText={setAuth} placeholder="Bearer ..." autoCapitalize="none" secureTextEntry/><Label text="Env JSON"/><Input value={env} onChangeText={setEnv} multiline/><Button text="Tambah server" icon="add-outline" onPress={create}/></Card>
+      <Card>
+        <View style={styles.rowBetween}>
+          <Text style={styles.sectionTitle}>MCP servers</Text>
+          <Text style={styles.listSub}>{servers.length} installed</Text>
+        </View>
+        {err ? <Text role="alert" style={styles.error}>{err}</Text> : null}
+        {notice ? <Text style={styles.success}>{notice}</Text> : null}
+        {!servers.length && !err ? <Text style={styles.muted}>No MCP servers installed yet.</Text> : null}
+        {servers.map(s => (
+          <View key={s.name} style={styles.compactListItem}>
+            <Pressable
+              accessibilityLabel={s.name}
+              aria-expanded={expanded === s.name}
+              onPress={() => { setConfirmRemove(''); setExpanded(expanded === s.name ? '' : s.name); }}
+              style={styles.compactMain}
+            >
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.listTitle}>{s.name}</Text>
+                <Text style={styles.listSub} numberOfLines={1}>{serverSub(s)}</Text>
+              </View>
+              <View style={[styles.statusDot, s.enabled === false && styles.statusDotOff]} />
+              <Ionicons name={expanded === s.name ? 'chevron-down' : 'chevron-forward'} size={18} color={colors.muted} />
+            </Pressable>
+            {expanded === s.name ? (
+              <View style={styles.detailsPanel}>
+                {s.env && Object.keys(s.env).length ? <Text style={styles.muted}>Environment variables · {Object.keys(s.env).join(', ')}</Text> : null}
+                {confirmRemove === s.name ? (
+                  <>
+                    <Text style={styles.text}>Remove {s.name} from this profile?</Text>
+                    <View style={styles.row}>
+                      <Button text="Cancel" secondary disabled={pending} onPress={() => setConfirmRemove('')} />
+                      <Button text="Confirm delete" icon="trash-outline" disabled={pending} onPress={() => void remove(s.name)} />
+                    </View>
+                  </>
+                ) : (
+                  <View style={styles.row}>
+                    <Button text="Test" secondary icon="flash-outline" disabled={pending} onPress={() => void test(s.name)} />
+                    <Button text={s.enabled === false ? 'Enable' : 'Disable'} secondary icon="power-outline" disabled={pending} onPress={() => void toggle(s)} />
+                    {s.source !== 'plugin' ? <Button text="Delete" secondary icon="trash-outline" disabled={pending} onPress={() => setConfirmRemove(s.name)} /> : null}
+                  </View>
+                )}
+              </View>
+            ) : null}
+          </View>
+        ))}
+      </Card>
+      <Card>
+        <Text style={styles.sectionTitle}>Add MCP server</Text>
+        <Label text="Name" />
+        <Input accessibilityLabel="Server name" value={name} onChangeText={setName} placeholder="filesystem" />
+        <View style={styles.row}>
+          <Button text="HTTP" secondary={transport !== 'http'} icon="globe-outline" onPress={() => { setTransport('http'); setFormError(''); }} />
+          <Button text="Stdio" secondary={transport !== 'stdio'} icon="terminal-outline" onPress={() => { setTransport('stdio'); setFormError(''); }} />
+        </View>
+        {transport === 'http' ? (
+          <>
+            <Label text="URL" />
+            <Input accessibilityLabel="Server URL" value={url} onChangeText={setUrl} placeholder="https://example.com/mcp" autoCapitalize="none" />
+            <Label text="Bearer token (optional)" />
+            <Input accessibilityLabel="Bearer token" value={auth} onChangeText={setAuth} autoCapitalize="none" autoComplete="off" secureTextEntry />
+          </>
+        ) : (
+          <>
+            <Label text="Command" />
+            <Input accessibilityLabel="Command" value={command} onChangeText={setCommand} placeholder="npx" autoCapitalize="none" />
+            <Label text="Arguments" />
+            <Input accessibilityLabel="Arguments" value={args} onChangeText={setArgs} placeholder="-y @modelcontextprotocol/server-filesystem" autoCapitalize="none" />
+            <Label text="Environment (JSON)" />
+            <Input accessibilityLabel="Environment (JSON)" value={env} onChangeText={setEnv} multiline autoCapitalize="none" autoCorrect={false} />
+          </>
+        )}
+        {formError ? <Text role="alert" style={styles.error}>{formError}</Text> : null}
+        <Button text="Add server" icon="add-outline" disabled={pending} onPress={create} />
+      </Card>
       <Card>
         <View style={styles.rowBetween}>
           <Text style={styles.sectionTitle}>MCP catalog (optional)</Text>
-          <Text style={styles.listSub}>{catalogSearch ? `${filteredCatalog.length} dari ${catalog.length}` : `${catalog.length} tersedia`}</Text>
+          <Text style={styles.listSub}>{catalogSearch ? `${filteredCatalog.length} of ${catalog.length}` : `${catalog.length} available`}</Text>
         </View>
-        <Input value={catalogSearch} onChangeText={(t: string)=>{ setCatalogSearch(t); setCatalogLimit(15); }} placeholder="Cari MCP (misal: notion, git, stripe)…" autoCapitalize="none" style={{ marginBottom: 10 }} />
+        <Input value={catalogSearch} onChangeText={(t: string)=>{ setCatalogSearch(t); setCatalogLimit(15); }} accessibilityLabel="Search MCP catalog" placeholder="Search MCP catalog…" autoCapitalize="none" style={{ marginBottom: 10 }} />
         {visibleCatalog.length === 0 ? (
           <Text style={styles.muted}>{catalogSearch ? 'No MCP servers match your search.' : 'Catalog is empty.'}</Text>
         ) : (
-          visibleCatalog.map(entry=><View key={entry.name} style={styles.compactListItem}><View style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(entry.name)}</Text><Text style={styles.listSub} numberOfLines={2}>{safeText(entry.description||entry.transport||'Catalog entry')}</Text>{Array.isArray(entry.env)&&entry.env.length?<Text style={styles.muted}>env: {entry.env.join(', ')}</Text>:null}</View><Button text="Install" secondary icon="download-outline" onPress={()=>void install(entry)}/></View></View>)
+          visibleCatalog.map(entry=><View key={entry.name} style={styles.compactListItem}><View style={styles.compactMain}><View style={{ flex: 1 }}><Text style={styles.listTitle}>{safeText(entry.name)}</Text><Text style={styles.listSub} numberOfLines={2}>{safeText(entry.description||entry.transport||'Catalog entry')}</Text>{Array.isArray(entry.env)&&entry.env.length?<Text style={styles.muted}>env: {entry.env.join(', ')}</Text>:null}</View><Button text="Install" secondary icon="download-outline" disabled={pending} onPress={()=>void install(entry)}/></View></View>)
         )}
         {filteredCatalog.length > catalogLimit ? (
           <View style={{ marginTop: 8 }}>
@@ -6626,26 +7016,25 @@ function McpScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: (
   </ScrollView>;
 }
 
-let cachedCronJobs: CronJob[] = [];
 
 function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: () => void }) {
   const { colors, styles } = useTheme();
-  const [jobs, setJobs] = useState<CronJob[]>(() => cachedCronJobs);
+  const [jobs, setJobs] = useState<CronJob[]>([]);
   const [name, setName] = useState('');
   const [schedule, setSchedule] = useState('every 4h');
   const [prompt, setPrompt] = useState('');
   const [err, setErr] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [busyJob, setBusyJob] = useState<{ id: string; action: 'pause' | 'run' | 'delete' } | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const load = async () => {
     if (!rest) return;
-    if (!cachedCronJobs.length) setLoading(true);
+    setLoading(true);
     try {
-      const data = await rest.cronJobs('all');
+      const data = await rest.cronJobs();
       const list = Array.isArray(data) ? data : [];
-      cachedCronJobs = list;
       setJobs(list);
     } catch(e: any) {
       setErr(e.message);
@@ -6655,14 +7044,17 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
   };
   useEffect(() => { load().catch(e => setErr(e.message)); }, [rest]);
   const create = async () => {
+    if (!rest || creating || !schedule.trim() || !prompt.trim()) return;
+    setCreating(true);
     try {
-      setErr(''); setNotice('Creating cron job…');
-      await rest?.createCronJob({ name, schedule, prompt });
+      setErr(''); setNotice('');
+      await rest.createCronJob({ name: name.trim(), schedule: schedule.trim(), prompt });
       setName('');
       setPrompt('');
-      setNotice(`Created cron "${name}".`);
+      setNotice(name.trim() ? `Created cron "${name.trim()}".` : 'Cron job created.');
       await load();
     } catch(e: any) { setErr(e.message); }
+    finally { setCreating(false); }
   };
   const togglePause = async (job: CronJob) => {
     const jid = safeText(job.job_id || job.id);
@@ -6678,7 +7070,6 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
         }
         return item;
       });
-      cachedCronJobs = updated;
       return updated;
     });
     setBusyJob({ id: jid, action: 'pause' });
@@ -6691,9 +7082,8 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
       } else {
         await rest?.resumeCronJob(jid);
       }
-      const data = await rest?.cronJobs('all');
+      const data = await rest?.cronJobs();
       if (Array.isArray(data)) {
-        cachedCronJobs = data;
         setJobs(data);
       }
     } catch (e: any) {
@@ -6711,10 +7101,10 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
     setErr('');
     try {
       await rest?.triggerCronJob(jid);
-      setNotice(`Cron "${jName}" triggered and finished.`);
+      setNotice(`Cron "${jName}" triggered.`);
     } catch (e: any) {
       if (e?.message?.includes('timeout')) {
-        setNotice(`Cron "${jName}" is still running in the background.`);
+        setNotice(`Cron "${jName}" did not respond in time. Check its status before retrying.`);
       } else {
         setErr(`Failed to run cron: ${e.message}`);
       }
@@ -6734,7 +7124,6 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
       await rest?.deleteCronJob(jid);
       setJobs(prev => {
         const updated = prev.filter(item => safeText(item.job_id || item.id) !== jid);
-        cachedCronJobs = updated;
         return updated;
       });
       setNotice(`Deleted cron "${jName}".`);
@@ -6753,11 +7142,11 @@ function CronScreen({ rest, onBack }: { rest: HermesRestClient | null; onBack?: 
         <Text style={styles.listSub}>{jobs.length} scheduled</Text>
       </View>
       {err ? <Text style={styles.error}>{err}</Text> : null}
-      {notice ? <Text style={notice.includes('Failed') ? styles.error : styles.success}>{notice}</Text> : null}
-      <Label text="Name" /><Input value={name} onChangeText={setName} placeholder="Morning operator brief" />
-      <Label text="Schedule" /><Input value={schedule} onChangeText={setSchedule} />
-      <Label text="Prompt" /><Input value={prompt} onChangeText={setPrompt} placeholder="What should Hermes do?" multiline />
-      <Button text="Create cron" icon="add-outline" onPress={create} />
+      {notice && !err ? <Text style={styles.success}>{notice}</Text> : null}
+      <Label text="Name (optional)" /><Input accessibilityLabel="Cron name" value={name} onChangeText={setName} placeholder="Morning operator brief" />
+      <Label text="Schedule" /><Input accessibilityLabel="Schedule" value={schedule} onChangeText={setSchedule} />
+      <Label text="Prompt" /><Input accessibilityLabel="Cron prompt" value={prompt} onChangeText={setPrompt} placeholder="What should Hermes do?" multiline />
+      <Button text={creating ? 'Creating…' : 'Create cron'} icon="add-outline" disabled={creating || !schedule.trim() || !prompt.trim()} onPress={create} />
     </Card>
     {loading && !jobs.length ? (
       <LoadingBlock label="Loading cron jobs…" />
@@ -6817,11 +7206,11 @@ function QuotaProgressLine({
 }: {
   label: string;
   resetText?: string | null;
-  pct: number;
+  pct?: number | null;
 }) {
   const { colors, styles } = useTheme();
-  const safePct = Number.isFinite(pct) ? pct : 100;
-  const barColor = safePct < 20 ? colors.bad : safePct < 50 ? colors.warn : colors.good;
+  const safePct = percent(pct);
+  const barColor = safePct === null ? colors.faint : safePct < 20 ? colors.bad : safePct < 50 ? colors.warn : colors.good;
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
       <View style={{ width: 110, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
@@ -6837,14 +7226,14 @@ function QuotaProgressLine({
           style={[
             styles.hostProgressFill,
             {
-              width: `${Math.min(100, Math.max(3, safePct))}%`,
+              width: `${safePct ?? 0}%`,
               backgroundColor: barColor,
             },
           ]}
         />
       </View>
       <Text style={[{ fontSize: 10.5, fontWeight: '700', color: colors.text, width: 36, textAlign: 'right' }, TABULAR_NUMS_STYLE]}>
-        {safePct}%
+        {safePct == null ? '—' : `${safePct}%`}
       </Text>
     </View>
   );
@@ -6853,13 +7242,13 @@ function QuotaProgressLine({
 function SettingsScreen({
   rest,
   profile,
-  statusPayload,
+  connected,
   onOpenSubScreen,
   onDisconnect,
 }: {
   rest: HermesRestClient | null;
   profile: ConnectionProfile | null;
-  statusPayload: any;
+  connected: boolean;
   onOpenSubScreen: (sub: SettingsSubScreen) => void;
   onDisconnect?: () => void;
 }) {
@@ -6881,10 +7270,10 @@ function SettingsScreen({
     if (!rest) return;
     setLoadingStats(true);
     try {
-      const s = await rest.systemStats().catch(() => null);
-      if (s) setStats(s);
-    } catch {}
-    finally {
+      setStats(await rest.systemStats());
+    } catch {
+      setStats(null);
+    } finally {
       setLoadingStats(false);
     }
   }, [rest]);
@@ -6893,10 +7282,10 @@ function SettingsScreen({
     if (!rest) return;
     setLoading9Router(true);
     try {
-      const data = await rest.router9Telemetry().catch(() => null);
-      if (data) setRouter9Stats(data);
-    } catch {}
-    finally {
+      setRouter9Stats(await rest.router9Telemetry());
+    } catch {
+      setRouter9Stats(null);
+    } finally {
       setLoading9Router(false);
     }
   }, [rest]);
@@ -6906,25 +7295,7 @@ function SettingsScreen({
     fetch9RouterStats().catch(() => undefined);
   }, [fetchHostStats, fetch9RouterStats]);
 
-  const hostname = stats?.hostname || 'hermes-agent';
-  const arch = stats?.arch === 'aarch64' ? 'ARM64' : (stats?.arch || 'Linux');
-  const os = stats?.os || 'Linux';
-  const cpuCount = stats?.cpu_count || 4;
-  const cpuPct = stats?.cpu_percent != null ? Number(stats.cpu_percent).toFixed(1) : '0.0';
-  const loads = Array.isArray(stats?.load_avg) ? stats.load_avg.map((n: number) => Number(n).toFixed(2)).join(', ') : '0.10, 0.15, 0.18';
-
-  const memUsedGb = stats?.memory?.used ? (stats.memory.used / (1024 ** 3)).toFixed(1) : '3.3';
-  const memTotalGb = stats?.memory?.total ? (stats.memory.total / (1024 ** 3)).toFixed(1) : '24.0';
-  const memPct = stats?.memory?.percent != null ? Number(stats.memory.percent).toFixed(1) : '13.8';
-
-  const diskUsedGb = stats?.disk?.used ? (stats.disk.used / (1024 ** 3)).toFixed(1) : '17.8';
-  const diskTotalGb = stats?.disk?.total ? (stats.disk.total / (1024 ** 3)).toFixed(1) : '200.0';
-  const diskPct = stats?.disk?.percent != null ? Number(stats.disk.percent).toFixed(1) : '8.9';
-
-  const uptimeSec = stats?.uptime_seconds || 0;
-  const uptimeHours = Math.floor(uptimeSec / 3600);
-  const uptimeMins = Math.floor((uptimeSec % 3600) / 60);
-  const uptimeStr = uptimeHours > 0 ? `${uptimeHours}h ${uptimeMins}m` : `${uptimeMins}m`;
+  const host = hostSummary(stats);
 
   const tonalSurface = isDark ? 'rgba(255, 255, 255, 0.035)' : 'rgba(15, 23, 42, 0.03)';
   const hairlineSep = isDark ? 'rgba(255, 255, 255, 0.065)' : 'rgba(15, 23, 42, 0.065)';
@@ -6941,12 +7312,12 @@ function SettingsScreen({
         {
           label: '5-Hour',
           resetText: formatResetCountdown(router9Stats?.quotas?.antigravity?.limit5hReset),
-          pct: router9Stats?.quotas?.antigravity?.limit5h ?? 100,
+          pct: router9Stats?.quotas?.antigravity?.limit5h,
         },
         {
           label: 'Weekly',
           resetText: formatResetCountdown(router9Stats?.quotas?.antigravity?.limitWeeklyReset),
-          pct: router9Stats?.quotas?.antigravity?.limitWeekly ?? 100,
+          pct: router9Stats?.quotas?.antigravity?.limitWeekly,
         },
       ],
     },
@@ -6961,12 +7332,12 @@ function SettingsScreen({
         {
           label: 'Monthly',
           resetText: formatResetCountdown(router9Stats?.quotas?.codebuddy?.monthly?.resetAt),
-          pct: router9Stats?.quotas?.codebuddy?.monthly?.remainingPct ?? 100,
+          pct: router9Stats?.quotas?.codebuddy?.monthly?.remainingPct,
         },
         {
           label: 'Bonus',
           resetText: formatResetCountdown(router9Stats?.quotas?.codebuddy?.bonus?.resetAt, 'exp '),
-          pct: router9Stats?.quotas?.codebuddy?.bonus?.remainingPct ?? 100,
+          pct: router9Stats?.quotas?.codebuddy?.bonus?.remainingPct,
         },
       ],
     },
@@ -6981,11 +7352,11 @@ function SettingsScreen({
         {
           label: 'Credits',
           resetText: formatResetCountdown(router9Stats?.quotas?.qoder?.credits?.resetAt),
-          pct: router9Stats?.quotas?.qoder?.credits?.remainingPct ?? 100,
+          pct: router9Stats?.quotas?.qoder?.credits?.remainingPct,
         },
       ],
     },
-  ];
+  ].filter(provider => provider.total > 0);
 
   const moduleItems: {
     key: SettingsSubScreen;
@@ -7037,9 +7408,10 @@ function SettingsScreen({
           <View style={styles.hostHeaderLeft}>
             <Ionicons name="server-outline" size={15} color={colors.muted} />
             <Text style={styles.hostTitle}>Host telemetry</Text>
-            <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.good }} />
+            <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: host ? colors.good : colors.muted }} />
           </View>
           <Pressable
+            disabled={loadingStats}
             onPress={fetchHostStats}
             style={({ pressed, hovered }: any) => [
               styles.compactIcon,
@@ -7056,47 +7428,29 @@ function SettingsScreen({
           </Pressable>
         </View>
 
-        <Text style={[styles.listSub, { marginTop: -4 }]}>
-          {hostname} · {os} {arch} · {cpuCount} vCPUs
-        </Text>
-
-        <View style={styles.hostGrid}>
-          {/* CPU Tile */}
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>CPU load</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{cpuPct}%</Text>
-            <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]} numberOfLines={1}>Load: {loads}</Text>
-          </View>
-
-          {/* RAM Tile */}
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Memory</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{memUsedGb} / {memTotalGb} GB</Text>
-            <View style={styles.hostProgressTrack}>
-              <View style={[styles.hostProgressFill, { width: `${Math.min(100, Math.max(5, Number(memPct)))}%` }]} />
+        {host ? (
+          <>
+            {host.identity ? <Text style={styles.listSub}>{host.identity}</Text> : null}
+            <View style={styles.hostGrid}>
+              {host.tiles.map(tile => (
+                <View key={tile.label} style={styles.hostTile}>
+                  <Text style={styles.hostTileLabel}>{tile.label}</Text>
+                  <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{tile.value}</Text>
+                  {tile.pct !== null ? (
+                    <View style={styles.hostProgressTrack}>
+                      <View style={[styles.hostProgressFill, { width: `${tile.pct}%` }]} />
+                    </View>
+                  ) : null}
+                  {tile.detail ? <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]}>{tile.detail}</Text> : null}
+                </View>
+              ))}
             </View>
-            <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]}>{memPct}% used</Text>
-          </View>
-
-          {/* DISK Tile */}
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Disk</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{diskUsedGb} / {diskTotalGb} GB</Text>
-            <View style={styles.hostProgressTrack}>
-              <View style={[styles.hostProgressFill, { width: `${Math.min(100, Math.max(5, Number(diskPct)))}%`, backgroundColor: colors.primary2 }]} />
-            </View>
-            <Text style={[styles.hostTileSub, TABULAR_NUMS_STYLE]}>{diskPct}% used</Text>
-          </View>
-
-          {/* UPTIME & RUNTIME Tile */}
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Uptime</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{uptimeStr}</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>
-              Hermes v{stats?.hermes_version || '0.22.5'} · Py {stats?.python_version || '3.14'}
-            </Text>
-          </View>
-        </View>
+          </>
+        ) : (
+          <Text style={styles.muted} accessibilityLiveRegion="polite">
+            {loadingStats ? 'Loading host data…' : 'Host data unavailable. Refresh to try again.'}
+          </Text>
+        )}
       </View>
 
       {/* 2. 9Router Usage Overview & Quota Tracker */}
@@ -7108,6 +7462,7 @@ function SettingsScreen({
             <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: router9Stats?.available ? colors.good : colors.muted }} />
           </View>
           <Pressable
+            disabled={loading9Router}
             onPress={fetch9RouterStats}
             style={({ pressed, hovered }: any) => [
               styles.compactIcon,
@@ -7124,107 +7479,112 @@ function SettingsScreen({
           </Pressable>
         </View>
 
-        <Text style={[styles.listSub, { marginTop: -4 }]}>
-          Port {router9Stats?.port || 20128} · 9Router Telemetry & Quota Engine
-        </Text>
+        {!router9Stats?.available ? (
+          <Text style={styles.muted} accessibilityLiveRegion="polite">
+            {loading9Router ? 'Loading usage…' : '9Router data unavailable. Check the integration or refresh to try again.'}
+          </Text>
+        ) : (
+          <>
+            {router9Stats.port ? <Text style={styles.listSub}>Port {router9Stats.port}</Text> : null}
+            {/* 4 Metrik Utama (Data Today) */}
+            <View style={styles.hostGrid}>
+              <View style={styles.hostTile}>
+                <Text style={styles.hostTileLabel}>Requests</Text>
+                <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{router9Stats?.today?.requests || 0}</Text>
+                <Text style={styles.hostTileSub} numberOfLines={1}>Today</Text>
+              </View>
 
-        {/* 4 Metrik Utama (Data Today) */}
-        <View style={styles.hostGrid}>
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Requests</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{router9Stats?.today?.requests || 0}</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Today</Text>
-          </View>
+              <View style={styles.hostTile}>
+                <Text style={styles.hostTileLabel}>Input tokens</Text>
+                <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{formatCompactNumber(router9Stats?.today?.promptTokens || 0)}</Text>
+                <Text style={styles.hostTileSub} numberOfLines={1}>Prompt</Text>
+              </View>
 
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Input tokens</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{formatCompactNumber(router9Stats?.today?.promptTokens || 0)}</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Prompt</Text>
-          </View>
+              <View style={styles.hostTile}>
+                <Text style={styles.hostTileLabel}>Output tokens</Text>
+                <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{formatCompactNumber(router9Stats?.today?.completionTokens || 0)}</Text>
+                <Text style={styles.hostTileSub} numberOfLines={1}>Completion</Text>
+              </View>
 
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Output tokens</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>{formatCompactNumber(router9Stats?.today?.completionTokens || 0)}</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Completion</Text>
-          </View>
-
-          <View style={styles.hostTile}>
-            <Text style={styles.hostTileLabel}>Est. cost</Text>
-            <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>${Number(router9Stats?.today?.cost || 0).toFixed(2)}</Text>
-            <Text style={styles.hostTileSub} numberOfLines={1}>Today</Text>
-          </View>
-        </View>
-
-        {/* Recent Requests — hairline list directly on the card */}
-        <View style={{ marginTop: 2, paddingTop: 12, borderTopWidth: 1, borderColor: hairlineSep, gap: 4 }}>
-          <View style={styles.rowBetween}>
-            <Text style={styles.label}>Recent models</Text>
-            <Text style={{ fontSize: 10.5, color: colors.faint }}>Latest 3</Text>
-          </View>
-
-          {router9Stats?.recentRequests?.length ? (
-            <View>
-              {router9Stats.recentRequests.slice(0, 3).map((req: any, idx: number) => (
-                <View key={req.id || idx} style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  paddingVertical: 9,
-                  borderTopWidth: idx > 0 ? 1 : 0,
-                  borderColor: hairlineSep
-                }}>
-                  <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6, marginRight: 8 }}>
-                    <Text style={{ fontSize: 12, fontWeight: '600', color: colors.text, flexShrink: 1 }} numberOfLines={1}>
-                      {safeText(req.model || 'Unknown')}
-                    </Text>
-                    <Text style={[{ fontSize: 10.5, color: colors.faint, flexShrink: 0 }, TABULAR_NUMS_STYLE]} numberOfLines={1}>
-                      {formatCompactNumber(req.promptTokens)} / {formatCompactNumber(req.completionTokens)}
-                    </Text>
-                  </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <Text style={[{ fontSize: 10.5, color: colors.faint }, TABULAR_NUMS_STYLE]}>
-                      {formatRelativeTime(req.timestamp)}
-                    </Text>
-                    <Text style={[{ fontSize: 11, fontWeight: '600', color: req.cost > 0 ? colors.text : colors.good }, TABULAR_NUMS_STYLE]}>
-                      {req.cost > 0 ? `$${Number(req.cost).toFixed(3)}` : 'Free'}
-                    </Text>
-                  </View>
-                </View>
-              ))}
+              <View style={styles.hostTile}>
+                <Text style={styles.hostTileLabel}>Est. cost</Text>
+                <Text style={[styles.hostTileValue, TABULAR_NUMS_STYLE]}>${Number(router9Stats?.today?.cost || 0).toFixed(2)}</Text>
+                <Text style={styles.hostTileSub} numberOfLines={1}>Today</Text>
+              </View>
             </View>
-          ) : (
-            <Text style={{ fontSize: 11.5, color: colors.faint, paddingVertical: 6 }}>
-              No requests recorded yet.
-            </Text>
-          )}
-        </View>
 
-        {/* Quota Tracker — hairline list directly on the card */}
-        <View style={{ marginTop: 2, paddingTop: 12, borderTopWidth: 1, borderColor: hairlineSep, gap: 10 }}>
-          <Text style={styles.label}>Provider quotas</Text>
+            {/* Recent Requests — hairline list directly on the card */}
+            <View style={{ marginTop: 2, paddingTop: 12, borderTopWidth: 1, borderColor: hairlineSep, gap: 4 }}>
+              <View style={styles.rowBetween}>
+                <Text style={styles.label}>Recent models</Text>
+                <Text style={{ fontSize: 10.5, color: colors.faint }}>Latest 3</Text>
+              </View>
 
-          <View style={{ gap: 10 }}>
-            {quotaProviders.map((qp, idx) => (
-              <React.Fragment key={qp.key}>
-                {idx > 0 ? <View style={{ height: 1, backgroundColor: hairlineSep }} /> : null}
-                <View style={{ gap: 6 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <Ionicons name={qp.icon} size={13} color={qp.iconColor} />
-                      <Text style={{ fontSize: 12, fontWeight: '600', color: colors.text }}>{qp.name}</Text>
+              {router9Stats?.recentRequests?.length ? (
+                <View>
+                  {router9Stats.recentRequests.slice(0, 3).map((req: any, idx: number) => (
+                    <View key={req.id || idx} style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      paddingVertical: 9,
+                      borderTopWidth: idx > 0 ? 1 : 0,
+                      borderColor: hairlineSep
+                    }}>
+                      <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6, marginRight: 8 }}>
+                        <Text style={{ fontSize: 12, fontWeight: '600', color: colors.text, flexShrink: 1 }} numberOfLines={1}>
+                          {safeText(req.model || 'Unknown')}
+                        </Text>
+                        <Text style={[{ fontSize: 10.5, color: colors.faint, flexShrink: 0 }, TABULAR_NUMS_STYLE]} numberOfLines={1}>
+                          {formatCompactNumber(req.promptTokens)} / {formatCompactNumber(req.completionTokens)}
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        <Text style={[{ fontSize: 10.5, color: colors.faint }, TABULAR_NUMS_STYLE]}>
+                          {formatRelativeTime(req.timestamp)}
+                        </Text>
+                        <Text style={[{ fontSize: 11, fontWeight: '600', color: req.cost > 0 ? colors.text : colors.good }, TABULAR_NUMS_STYLE]}>
+                          {req.cost > 0 ? `$${Number(req.cost).toFixed(3)}` : 'Free'}
+                        </Text>
+                      </View>
                     </View>
-                    <Text style={[{ fontSize: 10.5, fontWeight: '500', color: colors.faint }, TABULAR_NUMS_STYLE]}>
-                      {qp.active}/{qp.total} active
-                    </Text>
-                  </View>
-                  {qp.bars.map(b => (
-                    <QuotaProgressLine key={b.label} label={b.label} resetText={b.resetText} pct={b.pct} />
                   ))}
                 </View>
-              </React.Fragment>
-            ))}
-          </View>
-        </View>
+              ) : (
+                <Text style={{ fontSize: 11.5, color: colors.faint, paddingVertical: 6 }}>
+                  No requests recorded yet.
+                </Text>
+              )}
+            </View>
+            {quotaProviders.length > 0 ? (
+              <View style={{ marginTop: 2, paddingTop: 12, borderTopWidth: 1, borderColor: hairlineSep, gap: 10 }}>
+                <Text style={styles.label}>Provider quotas</Text>
+
+                <View style={{ gap: 10 }}>
+                  {quotaProviders.map((qp, idx) => (
+                    <React.Fragment key={qp.key}>
+                      {idx > 0 ? <View style={{ height: 1, backgroundColor: hairlineSep }} /> : null}
+                      <View style={{ gap: 6 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Ionicons name={qp.icon} size={13} color={qp.iconColor} />
+                            <Text style={{ fontSize: 12, fontWeight: '600', color: colors.text }}>{qp.name}</Text>
+                          </View>
+                          <Text style={[{ fontSize: 10.5, fontWeight: '500', color: colors.faint }, TABULAR_NUMS_STYLE]}>
+                            {qp.active}/{qp.total} active
+                          </Text>
+                        </View>
+                        {qp.bars.map(b => (
+                          <QuotaProgressLine key={b.label} label={b.label} resetText={b.resetText} pct={b.pct} />
+                        ))}
+                      </View>
+                    </React.Fragment>
+                  ))}
+                </View>
+              </View>
+            ) : null}
+          </>
+        )}
       </View>
 
       {/* Modules */}
@@ -7235,6 +7595,7 @@ function SettingsScreen({
             <React.Fragment key={item.key}>
               {idx > 0 ? <View style={styles.groupedRowDivider} /> : null}
               <Pressable
+                accessibilityLabel={item.title}
                 onPress={() => onOpenSubScreen(item.key)}
                 style={({ pressed, hovered }: any) => [
                   styles.groupedRow,
@@ -7260,7 +7621,7 @@ function SettingsScreen({
       <View style={styles.menuSection}>
         <Text style={styles.menuSectionTitle}>Preferences</Text>
         <View style={styles.groupedCard}>
-          <View style={[styles.groupedRow, { justifyContent: 'space-between' }]}>
+          <View style={[styles.groupedRow, { justifyContent: 'space-between', flexWrap: 'wrap' }]}>
             <Text style={styles.listTitle}>Text size</Text>
             <View style={[styles.drawerFilterRow, { width: 178, flexShrink: 0, gap: 0 }]}>
               <SlidingThumb
@@ -7291,6 +7652,9 @@ function SettingsScreen({
                 <Text style={styles.listSub}>Audio cues for thinking, streaming, and ready</Text>
               </View>
               <Pressable
+                role="switch"
+                aria-checked={soundEnabled}
+                accessibilityLabel="Voice alerts"
                 onPress={() => {
                   const next = !soundEnabled;
                   setSoundEnabled(next);
@@ -7302,7 +7666,7 @@ function SettingsScreen({
                 <View style={[styles.knob, soundEnabled && styles.knobOn]} />
               </Pressable>
             </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
               <Pressable
                 onPress={() => playVoiceAlert('processing', { provider: 'combos', model: 'MODELSPAN', reasoning: 'high' })}
                 style={({ pressed }: any) => [pressed && { opacity: 0.6 }]}
@@ -7331,13 +7695,13 @@ function SettingsScreen({
         <Text style={styles.menuSectionTitle}>Connection</Text>
         <Card>
           <View style={styles.rowBetween}>
-            <Text style={styles.listTitle}>{profile?.name || 'Hermes Agent'}</Text>
+            <Text style={[styles.listTitle, { flex: 1 }]} numberOfLines={1}>{profile?.name || 'Hermes Agent'}</Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-              <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.good }} />
-              <Text style={{ fontSize: 11, fontWeight: '500', color: colors.muted }}>Connected</Text>
+              <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: connected ? colors.good : colors.warn }} />
+              <Text style={{ fontSize: 11, fontWeight: '500', color: colors.muted }}>{connected ? 'Connected' : 'Reconnecting…'}</Text>
             </View>
           </View>
-          <Text style={styles.listSub}>{profile?.baseUrl || 'Not connected'} · {profile?.username || 'admin'}</Text>
+          <Text style={styles.listSub}>{[profile?.baseUrl, profile?.username].filter(Boolean).join(' · ')}</Text>
           {onDisconnect ? (
             <View style={{ marginTop: 2, alignSelf: 'flex-start' }}>
               <Button text="Disconnect" secondary icon="log-out-outline" onPress={onDisconnect} />
@@ -7402,13 +7766,13 @@ function ProfileCopyPanel({ rest }: { rest: HermesRestClient | null }) {
 }
 
 function LoadingBlock({ label, compact }: { label: string; compact?: boolean }) { const { colors, styles } = useTheme(); return <View style={[styles.loading, compact && { padding: 12 }]}><ActivityIndicator color={colors.primary2} /><Text style={styles.muted}>{label}</Text></View>; }
-function ToggleRow({ title, sub, on, onPress }: { title:string; sub:string; on:boolean; onPress:()=>void }) { const { styles } = useTheme(); return <Pressable style={({ pressed }: any) => [styles.listItem, pressed && { opacity: 0.78 }]} onPress={onPress}><View style={{flex:1}}><Text style={styles.listTitle}>{title}</Text><Text style={styles.listSub}>{sub}</Text></View><View style={[styles.toggle,on&&styles.toggleOn]}><View style={[styles.knob,on&&styles.knobOn]}/></View></Pressable>; }
+function ToggleRow({ title, sub, on, onPress }: { title:string; sub:string; on:boolean; onPress:()=>void }) { const { styles } = useTheme(); return <Pressable role="switch" aria-checked={on} accessibilityLabel={title} style={({ pressed }: any) => [styles.listItem, pressed && { opacity: 0.78 }]} onPress={onPress}><View style={{flex:1}}><Text style={styles.listTitle}>{title}</Text><Text style={styles.listSub}>{sub}</Text></View><View style={[styles.toggle,on&&styles.toggleOn]}><View style={[styles.knob,on&&styles.knobOn]}/></View></Pressable>; }
 function JsonCard({ title, data }: { title:string; data:any }) { const { styles } = useTheme(); return <Card><Text style={styles.sectionTitle}>{title}</Text><Text style={styles.code}>{safeText(data ?? {}).slice(0,2200)}</Text></Card>; }
 function Empty({ title, body }: { title:string; body:string }) { const { styles } = useTheme(); return <Card><Text style={styles.sectionTitle}>{title}</Text><Text style={styles.muted}>{body}</Text></Card>; }
 function Card({ children }: { children: React.ReactNode }) { const { styles } = useTheme(); return <View style={styles.card}>{children}</View>; }
 function Label({ text }: { text:string }) { const { styles } = useTheme(); return <Text style={styles.label}>{text}</Text>; }
 function Input(props: any) { const { colors, styles } = useTheme(); return <TextInput {...props} placeholderTextColor={colors.faint} style={[styles.input, props.multiline && { minHeight: 96, textAlignVertical: 'top' }, props.style]} />; }
-function Button({ text, icon, onPress, secondary, disabled }: { text:string; icon?: keyof typeof Ionicons.glyphMap; onPress?:()=>void; secondary?:boolean; disabled?:boolean }) { const { colors, styles } = useTheme(); return <Pressable disabled={disabled} onPress={onPress} style={({ pressed, hovered }: any) => [styles.button, secondary && styles.buttonSecondary, disabled && { opacity: 0.45 }, hovered && !disabled && { opacity: 0.9 }, pressed && !disabled && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}>{icon?<Ionicons name={icon} size={15} color={secondary ? colors.text : colors.primaryInk}/>:null}<Text style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{text}</Text></Pressable>; }
+function Button({ text, icon, onPress, secondary, disabled }: { text:string; icon?: keyof typeof Ionicons.glyphMap; onPress?:()=>void; secondary?:boolean; disabled?:boolean }) { const { colors, styles } = useTheme(); return <Pressable accessibilityLabel={text} disabled={disabled} onPress={onPress} style={({ pressed, hovered }: any) => [styles.button, secondary && styles.buttonSecondary, disabled && { opacity: 0.45 }, hovered && !disabled && { opacity: 0.9 }, pressed && !disabled && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}>{icon?<Ionicons name={icon} size={15} color={secondary ? colors.text : colors.primaryInk}/>:null}<Text style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{text}</Text></Pressable>; }
 function Command({ text }: { text:string }) { const { styles } = useTheme(); return <Text style={styles.code}>{text}</Text>; }
 
 const styles = fallbackStyles;

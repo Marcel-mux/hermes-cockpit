@@ -46,11 +46,26 @@ async function deleteItem(key: string): Promise<void> {
 export async function loadProfiles(): Promise<ConnectionProfile[]> {
   const raw = await getItem(KEY);
   if (!raw) return [];
-  try { return JSON.parse(raw) as ConnectionProfile[]; } catch { return []; }
+  try {
+    const rows: unknown = JSON.parse(raw);
+    if (!Array.isArray(rows)) return [];
+    const profiles: ConnectionProfile[] = rows.filter(p =>
+      p && typeof p.id === 'string' && typeof p.baseUrl === 'string' && typeof p.name === 'string'
+    );
+    if (Platform.OS === 'web' && profiles.some(p => p.password != null || p.wsTicket != null || p.token)) {
+      // Migrate legacy entries on first read. Only the current connection may use them.
+      await saveProfiles(profiles);
+    }
+    return profiles;
+  } catch { return []; }
 }
 
 export async function saveProfiles(profiles: ConnectionProfile[]): Promise<void> {
-  await setItem(KEY, JSON.stringify(profiles));
+  // Web reuses the dashboard cookie. Never put login secrets in localStorage.
+  const saved = Platform.OS === 'web'
+    ? profiles.map(p => ({ ...p, token: '', password: undefined, wsTicket: undefined }))
+    : profiles;
+  await setItem(KEY, JSON.stringify(saved));
 }
 
 export async function upsertProfile(profile: ConnectionProfile): Promise<ConnectionProfile[]> {
@@ -68,16 +83,16 @@ export async function deleteProfile(id: string): Promise<ConnectionProfile[]> {
 
 const SESSION_KEY = 'hermes-mobile.last-session-id.v1';
 
-export async function loadLastSessionId(): Promise<string | null> {
-  return await getItem(SESSION_KEY);
+export async function loadLastSessionId(scope: string): Promise<string | null> {
+  return await getItem(`${SESSION_KEY}.${scope}`);
 }
 
-export async function saveLastSessionId(id: string): Promise<void> {
-  await setItem(SESSION_KEY, id);
+export async function saveLastSessionId(id: string, scope: string): Promise<void> {
+  await setItem(`${SESSION_KEY}.${scope}`, id);
 }
 
-export async function clearLastSessionId(): Promise<void> {
-  await deleteItem(SESSION_KEY);
+export async function clearLastSessionId(scope: string): Promise<void> {
+  await deleteItem(`${SESSION_KEY}.${scope}`);
 }
 
 const THEME_KEY = 'hermes-mobile.theme-mode.v1';
@@ -103,14 +118,14 @@ export async function saveThemePreset(preset: string): Promise<void> {
 
 const MSG_MODELS_KEY = 'hermes-mobile.message-models.v1';
 
-export async function loadMessageModels(): Promise<Record<string, string>> {
-  const raw = await getItem(MSG_MODELS_KEY);
+export async function loadMessageModels(scope: string): Promise<Record<string, string>> {
+  const raw = await getItem(`${MSG_MODELS_KEY}.${scope}`);
   if (!raw) return {};
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
-export async function saveMessageModels(map: Record<string, string>): Promise<void> {
-  await setItem(MSG_MODELS_KEY, JSON.stringify(map));
+export async function saveMessageModels(map: Record<string, string>, scope: string): Promise<void> {
+  await setItem(`${MSG_MODELS_KEY}.${scope}`, JSON.stringify(map));
 }
 
 const HERMES_PROFILE_KEY = 'hermes-mobile.selected-hermes-profile.v1';

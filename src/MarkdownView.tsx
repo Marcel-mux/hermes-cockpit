@@ -323,6 +323,8 @@ function CodeBlock({ lang, code, colors, isDark }: { lang: string; code: string;
       <View style={[styles.codeHeader, { backgroundColor: headerBg, borderBottomColor: borderCol }]}>
         <Text style={[styles.codeLangText, { color: colors.muted }]}>{lang || 'code'}</Text>
         <Pressable
+          role="button"
+          accessibilityLabel={copied ? 'Code copied' : 'Copy code'}
           onPress={handleCopy}
           style={({ pressed, hovered }: any) => [
             styles.copyBtn,
@@ -373,6 +375,7 @@ function FormattedInline({ text, colors, isDark }: { text: string; colors: any; 
           return (
             <Text
               key={`l-${index}`}
+              role="link"
               onPress={() => { Linking.openURL(href).catch(() => undefined); }}
               style={{
                 color: colors.primary2 || colors.primary,

@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Web / PWA](https://img.shields.io/badge/Platform-Web%20%7C%20PWA%20%7C%20Android%20%7C%20iOS-2563eb.svg)](#manual-installation-nodejs)
-[![Runtime: Node.js 22+](https://img.shields.io/badge/Node.js-22+-green.svg)](https://nodejs.org/)
+[![Runtime: Node.js 22.13+](https://img.shields.io/badge/Node.js-22.13+-green.svg)](https://nodejs.org/)
 [![Docker: Ready](https://img.shields.io/badge/Docker-Ready-2496ed.svg)](#quick-start-with-docker)
 
 </div>
@@ -124,7 +124,7 @@ Open `http://<your-server-ip>:8088` in your browser.
 
 ### Prerequisites
 
-- **Node.js** >= 22.0.0 (uses native `node:sqlite`)
+- **Node.js** 22.13 or later for built-in `node:sqlite` without a feature flag.
 - An active **Hermes Agent** installation running the dashboard backend.
 
 ### Steps
@@ -133,7 +133,7 @@ Open `http://<your-server-ip>:8088` in your browser.
 git clone https://github.com/Marcel-mux/hermes-cockpit.git
 cd hermes-cockpit
 
-npm install
+npm ci
 npm run build:web
 npm start
 ```
@@ -174,7 +174,7 @@ sudo systemctl enable --now hermes-cockpit.service
 
 ## Configuration & Environment Variables
 
-Copy `.env.example` to `.env` or pass variables via Docker / systemd:
+For a manual installation, copy `.env.example` to `.env` and run `node --env-file=.env server.mjs`. With Docker or systemd, set the variables in the service configuration.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -207,7 +207,9 @@ Copy `.env.example` to `.env` or pass variables via Docker / systemd:
 hermes profile create hermes-cockpit --clone --description "Dedicated Mobile Cockpit"
 ```
 
-Hermes Cockpit automatically scopes mobile sessions to this profile.
+Cockpit starts with the `hermes-cockpit` profile. Pick a profile in the sidebar or drawer to change it. Chat history, model selection, logs, skills, MCP servers and cron jobs use the selected profile. The last chat and message model cache are separate for each backend and profile. Local context and activity data require read access to that profile’s database.
+
+On the web, Cockpit remembers backend details and uses the dashboard session cookie for password sign-in. Passwords, session tokens and WebSocket tickets stay out of local storage. Enter a manual token again after reloading if the dashboard cannot supply one. Native apps use Expo SecureStore.
 
 ---
 
@@ -217,8 +219,15 @@ Hermes Cockpit automatically scopes mobile sessions to this profile.
 # TypeScript type check
 npm run typecheck
 
-# Turn-state unit tests (18 tests)
+# Turn logic, REST and WebSocket clients, telemetry and the proxy.
+# The proxy tests use a temporary SQLite database and a mock dashboard.
+npm test
+
+# Run only the turn-state tests
 npm run test:turn
+
+# Optional live status check with HERMES_MOBILE_URL and HERMES_MOBILE_TOKEN set
+npm run test:api
 
 # Build production web bundle + copy PWA shell & icons to dist/
 npm run build:web

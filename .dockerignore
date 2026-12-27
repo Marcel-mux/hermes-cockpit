@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+node_modules
+.expo
+.expo-shared
+.tmp-tests
+dist
+dist-web
+web-build
+*.log
+*.apk
